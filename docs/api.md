@@ -425,7 +425,7 @@ Content-Type: application/json
 
 - 支持 `user_ids` 显式指定用户，或用 `limit` 选择最近活跃用户
 - `async=true` 时返回 `pending` 任务，后台循环会自动执行
-- 当前任务状态支持 `pending`、`running`、`completed`、`failed`
+- 当前任务状态支持 `pending`、`running`、`completed`、`failed`、`cancelled`
 
 ## 23. 查询标签重算任务列表
 
@@ -438,7 +438,19 @@ GET /tags/rebuild/tasks?actor=ops-console&status=completed&scope=explicit_user_i
 - 支持按 `actor`、`status`、`scope`、`created_from`、`created_to` 过滤
 - `scope` 当前支持 `explicit_user_ids`、`recent_active_users`
 
-## 24. 查询标签重算任务详情
+## 24. 查询标签重算任务统计
+
+```http
+GET /tags/rebuild/stats?actor=ops-console&scope=explicit_user_ids
+```
+
+说明：
+
+- 支持按 `actor`、`status`、`scope`、`created_from`、`created_to` 过滤统计范围
+- 返回任务数量分布，以及累计 `requested/succeeded/failed/cancelled`
+- `success_rate = total_succeeded / total_requested`
+
+## 25. 查询标签重算任务详情
 
 ```http
 GET /tags/rebuild/tasks/1
@@ -447,8 +459,34 @@ GET /tags/rebuild/tasks/1
 说明：
 
 - 返回任务的请求参数、目标 `user_ids`、重试次数和完成状态
+- 详情中会包含 `cancelled`
 
-## 25. 查询标签重算任务明细
+## 25.1 查询标签重算失败明细
+
+```http
+GET /tags/rebuild/tasks/1/failures?page=1&size=50
+```
+
+说明：
+
+- 只返回本次任务里失败的用户明细
+- 当前默认每页 `50` 条，最大 `200` 条
+- 返回字段包含 `user_id`、`error`、`updated_at`
+
+## 26. 取消标签重算任务
+
+```http
+POST /tags/rebuild/tasks/1/cancel
+X-Actor: ops-console
+```
+
+说明：
+
+- `pending` 任务会直接终止并把全部未执行用户标记为 `cancelled`
+- `running` 任务会进入协作式取消，执行循环会在下一位用户前感知取消并停止
+- 已经 `completed`、`failed`、`cancelled` 的任务不能再次取消
+
+## 27. 查询标签重算任务明细
 
 ```http
 GET /tags/rebuild/tasks/1/items?page=1&size=100&status=failed
@@ -456,10 +494,22 @@ GET /tags/rebuild/tasks/1/items?page=1&size=100&status=failed
 
 说明：
 
-- `status` 可选，支持 `success`、`failed`
+- `status` 可选，支持 `success`、`failed`、`cancelled`
 - 用于查看每个用户在批量重算里的执行结果
 
-## 26. 创建动态标签规则
+## 28. 导出标签重算任务 CSV
+
+```http
+GET /tags/rebuild/tasks/1/export.csv?status=failed
+```
+
+说明：
+
+- 仅已结束任务支持导出，`pending/running` 会拒绝导出
+- 支持按 `status=success|failed|cancelled` 过滤导出内容
+- 导出列固定为 `user_id`、`status`、`error`、`updated_at`
+
+## 29. 创建动态标签规则
 
 ```http
 POST /tag-rules
@@ -491,7 +541,7 @@ Content-Type: application/json
 - 规则创建后默认是 `draft`，不会立刻参与运行时计算
 - 响应会返回 `current_version=1`、`approved_version=0`
 
-## 27. 查询动态标签规则列表
+## 30. 查询动态标签规则列表
 
 ```http
 GET /tag-rules?enabled=true&tag_code=intent_payment
@@ -503,7 +553,7 @@ GET /tag-rules?enabled=true&tag_code=intent_payment
 - `status` 也支持过滤，当前支持 `draft`、`pending_review`、`approved`、`rejected`
 - 结果按 `enabled desc, priority desc, id desc` 返回
 
-## 28. 查询动态标签规则详情
+## 31. 查询动态标签规则详情
 
 ```http
 GET /tag-rules/1
@@ -513,7 +563,7 @@ GET /tag-rules/1
 
 - 返回完整规则定义，包括匹配条件、标签输出和运行参数
 
-## 29. 更新动态标签规则
+## 32. 更新动态标签规则
 
 ```http
 PUT /tag-rules/1
@@ -534,7 +584,7 @@ Content-Type: application/json
 - 当前更新接口支持“按已存在规则做覆盖式补全”，未传字段会沿用原规则已有值
 - 更新后会生成新的草稿版本，并保留之前的已审批版本继续在线
 
-## 30. 提交规则审核
+## 33. 提交规则审核
 
 ```http
 POST /tag-rules/1/submit
@@ -547,7 +597,7 @@ X-Actor: ops-console
 - 提交后规则状态会变成 `pending_review`
 - 运行时仍继续使用上一版已审批版本
 
-## 31. 审批通过规则
+## 34. 审批通过规则
 
 ```http
 POST /tag-rules/1/approve
@@ -567,7 +617,7 @@ Content-Type: application/json
 - 审批通过后，`approved_version` 会切到当前版本
 - 运行时缓存会失效，后续短信会按新审批版本参与计算
 
-## 32. 驳回规则
+## 35. 驳回规则
 
 ```http
 POST /tag-rules/1/reject
@@ -586,7 +636,7 @@ Content-Type: application/json
 - 驳回后当前草稿版本不会上线
 - 如果此前已有已审批版本，运行时会继续使用旧版本
 
-## 33. 查询规则版本历史
+## 36. 查询规则版本历史
 
 ```http
 GET /tag-rules/1/versions
@@ -597,7 +647,7 @@ GET /tag-rules/1/versions
 - 返回该规则所有版本快照，按 `version desc` 排序
 - 每个版本会返回 `status`、`actor`、`submitted_by`、`reviewed_by`、`review_comment`
 
-## 34. 归档规则
+## 37. 归档规则
 
 ```http
 POST /tag-rules/1/archive
@@ -617,7 +667,7 @@ Content-Type: application/json
 - 归档后 `status=archived`，`approved_version=0`
 - 历史版本和审计记录会保留，不会物理删除
 
-## 35. 查询规则审计列表
+## 38. 查询规则审计列表
 
 ```http
 GET /tag-rules/audit?rule_id=1&action=approve&page=1&size=20
@@ -629,7 +679,7 @@ GET /tag-rules/audit?rule_id=1&action=approve&page=1&size=20
 - `action` 当前支持 `create`、`update`、`submit`、`approve`、`reject`、`archive`
 - 返回按 `created_at desc, id desc` 排序
 
-## 36. 查询单条规则审计
+## 39. 查询单条规则审计
 
 ```http
 GET /tag-rules/1/audit?page=1&size=20
@@ -640,7 +690,7 @@ GET /tag-rules/1/audit?page=1&size=20
 - 用于查看单条规则的完整操作轨迹
 - 返回字段包含 `version`、`action`、`actor`、`from_status`、`to_status`、`comment`、`payload`
 
-## 37. 恢复归档规则
+## 40. 恢复归档规则
 
 ```http
 POST /tag-rules/1/restore
@@ -660,7 +710,7 @@ Content-Type: application/json
 - 恢复会基于当前归档版本复制一版新的 `draft`
 - 恢复后的规则在再次 `submit + approve` 之前不会重新参与运行时计算
 
-## 38. 按历史版本回滚
+## 41. 按历史版本回滚
 
 ```http
 POST /tag-rules/1/versions/2/rollback
@@ -680,7 +730,7 @@ Content-Type: application/json
 - 新草稿仍需重新 `submit + approve`
 - 回滚动作会记录到规则审计中，`action=rollback`
 
-## 39. 预览临时规则草案
+## 42. 预览临时规则草案
 
 ```http
 POST /tag-rules/preview
@@ -710,7 +760,7 @@ Content-Type: application/json
 - 不会落库、不写标签、不产生审计
 - `include_builtin=true` 时会额外返回内置规则结果和合并后的结果
 
-## 40. 预览已保存规则或历史版本
+## 43. 预览已保存规则或历史版本
 
 ```http
 POST /tag-rules/1/preview
@@ -731,7 +781,7 @@ Content-Type: application/json
 - 可以预览 `draft`、`approved`、`rejected`、`archived` 等任意已保存版本
 - 预览结果会返回 `matched`、`preview.tags`、`preview.evidences`、`platform`、`time_slot`
 
-## 41. 回放临时规则效果
+## 44. 回放临时规则效果
 
 ```http
 POST /tag-rules/replay
@@ -760,7 +810,7 @@ Content-Type: application/json
 - 返回 `scanned`、`matched`、`matched_users`、`match_rate`、`platform_summary`、`time_slot_summary`
 - 样本结果只返回命中的短信样本，并会对手机号和验证码做脱敏
 
-## 42. 回放已保存规则或历史版本效果
+## 45. 回放已保存规则或历史版本效果
 
 ```http
 POST /tag-rules/1/replay
@@ -781,7 +831,7 @@ Content-Type: application/json
 - 可用于比较当前草稿和历史已审批版本的潜在命中差异
 - 不会写标签、不改状态、不产生审计
 
-## 43. 检测临时规则冲突
+## 46. 检测临时规则冲突
 
 ```http
 POST /tag-rules/conflicts
@@ -809,7 +859,7 @@ Content-Type: application/json
 - 如果命中重叠，还会返回 `shared_keywords`、`shared_regex_patterns`、`shared_platforms`、`shared_time_slots`
 - `include_archived=true` 时会把已归档规则也纳入冲突分析
 
-## 44. 检测已保存规则或历史版本冲突
+## 47. 检测已保存规则或历史版本冲突
 
 ```http
 POST /tag-rules/1/conflicts

@@ -481,12 +481,13 @@ func (r *Repository) CompleteTagRebuildTask(ctx context.Context, taskID int64, r
 	status := normalizeTagRebuildTaskStatus(response.Status)
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 UPDATE %s
-SET status = ?, error_message = NULL, requested_count = ?, succeeded_count = ?, failed_count = ?, completed_at = ?, updated_at = ?
+SET status = ?, error_message = NULL, requested_count = ?, succeeded_count = ?, failed_count = ?, cancelled_count = ?, completed_at = ?, updated_at = ?
 WHERE id = ?`, tagRebuildTaskTable),
 		status,
 		response.Requested,
 		response.Succeeded,
 		response.Failed,
+		response.Cancelled,
 		now,
 		now,
 		taskID,
@@ -502,11 +503,18 @@ WHERE id = ?`, tagRebuildTaskTable),
 	for _, failure := range response.Failures {
 		failuresByUserID[failure.UserID] = trimToLength(strings.TrimSpace(failure.Error), 255)
 	}
+	cancelledByUserID := make(map[int64]struct{}, len(response.CancelledUserIDs))
+	for _, userID := range response.CancelledUserIDs {
+		cancelledByUserID[userID] = struct{}{}
+	}
 
 	for index, userID := range response.UserIDs {
 		itemStatus := "success"
-		errorMessage := ""
-		if failure, ok := failuresByUserID[userID]; ok {
+		var errorMessage any
+		if _, ok := cancelledByUserID[userID]; ok {
+			itemStatus = "cancelled"
+			errorMessage = "task cancelled before execution"
+		} else if failure, ok := failuresByUserID[userID]; ok {
 			itemStatus = "failed"
 			errorMessage = failure
 		}
@@ -517,7 +525,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`, tagRebuildTaskItemTable),
 			index+1,
 			userID,
 			itemStatus,
-			nullableString(errorMessage),
+			errorMessage,
 			now,
 			now,
 		); err != nil {
@@ -539,6 +547,28 @@ WHERE id = ?`, tagRebuildTaskTable),
 		taskID,
 	)
 	return err
+}
+
+func (r *Repository) MarkTagRebuildTaskCancelled(ctx context.Context, taskID int64, fromStatus, actor string) (bool, error) {
+	now := time.Now()
+	message := trimToLength(fmt.Sprintf("cancelled by %s", strings.TrimSpace(actor)), 255)
+	result, err := r.db.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s
+SET status = 'cancelled', error_message = ?, updated_at = ?
+WHERE id = ? AND status = ?`, tagRebuildTaskTable),
+		message,
+		now,
+		taskID,
+		fromStatus,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 func (r *Repository) UpdateTagRebuildTaskStatus(ctx context.Context, taskID int64, fromStatus, toStatus string) (bool, error) {
@@ -693,7 +723,7 @@ func (r *Repository) GetTagRebuildTaskStatus(ctx context.Context, taskID int64) 
 
 func (r *Repository) GetTagRebuildTask(ctx context.Context, taskID int64) (*domain.TagRebuildTaskDetail, error) {
 	row := r.db.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT id, actor, scope, status, error_message, retry_count, requested_count, succeeded_count, failed_count, started_at, created_at, completed_at, updated_at, request_json, user_ids_json
+SELECT id, actor, scope, status, error_message, retry_count, requested_count, succeeded_count, failed_count, cancelled_count, started_at, created_at, completed_at, updated_at, request_json, user_ids_json
 FROM %s
 WHERE id = ?`, tagRebuildTaskTable), taskID)
 
@@ -713,6 +743,7 @@ WHERE id = ?`, tagRebuildTaskTable), taskID)
 		&detail.Requested,
 		&detail.Succeeded,
 		&detail.Failed,
+		&detail.Cancelled,
 		&startedAt,
 		&detail.CreatedAt,
 		&completedAt,
@@ -785,7 +816,7 @@ func (r *Repository) ListTagRebuildTasks(ctx context.Context, request domain.Tag
 
 	queryArgs := append(append([]any{}, args...), request.Size, (request.Page-1)*request.Size)
 	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT id, actor, scope, status, error_message, retry_count, requested_count, succeeded_count, failed_count, started_at, created_at, completed_at, updated_at
+SELECT id, actor, scope, status, error_message, retry_count, requested_count, succeeded_count, failed_count, cancelled_count, started_at, created_at, completed_at, updated_at
 FROM %s`+whereSQL+`
 ORDER BY created_at DESC, id DESC
 LIMIT ? OFFSET ?`, tagRebuildTaskTable), queryArgs...)
@@ -810,6 +841,7 @@ LIMIT ? OFFSET ?`, tagRebuildTaskTable), queryArgs...)
 			&item.Requested,
 			&item.Succeeded,
 			&item.Failed,
+			&item.Cancelled,
 			&startedAt,
 			&item.CreatedAt,
 			&completedAt,
@@ -838,6 +870,120 @@ LIMIT ? OFFSET ?`, tagRebuildTaskTable), queryArgs...)
 		Size:  request.Size,
 		Items: items,
 	}, nil
+}
+
+func (r *Repository) GetTagRebuildTaskStats(ctx context.Context, request domain.TagRebuildTaskStatsRequest) (*domain.TagRebuildTaskStatsResponse, error) {
+	filters := make([]string, 0, 5)
+	args := make([]any, 0, 6)
+	if request.Actor != "" {
+		filters = append(filters, "actor = ?")
+		args = append(args, request.Actor)
+	}
+	if request.Status != "" {
+		filters = append(filters, "status = ?")
+		args = append(args, request.Status)
+	}
+	if request.Scope != "" {
+		filters = append(filters, "scope = ?")
+		args = append(args, request.Scope)
+	}
+	if request.CreatedFrom != nil {
+		filters = append(filters, "created_at >= ?")
+		args = append(args, *request.CreatedFrom)
+	}
+	if request.CreatedTo != nil {
+		filters = append(filters, "created_at <= ?")
+		args = append(args, *request.CreatedTo)
+	}
+
+	whereSQL := ""
+	if len(filters) > 0 {
+		whereSQL = " WHERE " + strings.Join(filters, " AND ")
+	}
+
+	response := &domain.TagRebuildTaskStatsResponse{}
+	err := r.db.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT
+    COUNT(1) AS total_tasks,
+    COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_tasks,
+    COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running_tasks,
+    COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_tasks,
+    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_tasks,
+    COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_tasks,
+    COALESCE(SUM(requested_count), 0) AS total_requested,
+    COALESCE(SUM(succeeded_count), 0) AS total_succeeded,
+    COALESCE(SUM(failed_count), 0) AS total_failed,
+    COALESCE(SUM(cancelled_count), 0) AS total_cancelled
+FROM %s`, tagRebuildTaskTable)+whereSQL, args...).Scan(
+		&response.TotalTasks,
+		&response.PendingTasks,
+		&response.RunningTasks,
+		&response.CompletedTasks,
+		&response.FailedTasks,
+		&response.CancelledTasks,
+		&response.TotalRequested,
+		&response.TotalSucceeded,
+		&response.TotalFailed,
+		&response.TotalCancelled,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if response.TotalRequested > 0 {
+		response.SuccessRate = float64(response.TotalSucceeded) / float64(response.TotalRequested)
+	}
+	return response, nil
+}
+
+func (r *Repository) GetTagRebuildTaskFailuresPage(ctx context.Context, taskID int64, page, size int) (*domain.TagRebuildTaskFailurePage, error) {
+	var status string
+	if err := r.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT status FROM %s WHERE id = ?`, tagRebuildTaskTable), taskID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var total int
+	if err := r.db.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT COUNT(1)
+FROM %s
+WHERE task_id = ? AND status = 'failed'`, tagRebuildTaskItemTable), taskID).Scan(&total); err != nil {
+		return nil, err
+	}
+
+	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
+SELECT user_id, error_message, updated_at
+FROM %s
+WHERE task_id = ? AND status = 'failed'
+ORDER BY row_no ASC
+LIMIT ? OFFSET ?`, tagRebuildTaskItemTable), taskID, size, (page-1)*size)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]domain.TagRebuildTaskFailureItem, 0)
+	for rows.Next() {
+		var item domain.TagRebuildTaskFailureItem
+		var errorMessage sql.NullString
+		if err := rows.Scan(&item.UserID, &errorMessage, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if errorMessage.Valid {
+			item.Error = errorMessage.String
+		}
+		items = append(items, item)
+	}
+
+	return &domain.TagRebuildTaskFailurePage{
+		TaskID: taskID,
+		Status: status,
+		Total:  total,
+		Page:   page,
+		Size:   size,
+		Items:  items,
+	}, rows.Err()
 }
 
 func (r *Repository) GetTagRebuildTaskItemsPage(ctx context.Context, taskID int64, page, size int, statusFilter string) (*domain.TagRebuildTaskItemPage, error) {
@@ -891,6 +1037,34 @@ LIMIT ? OFFSET ?`, tagRebuildTaskItemTable), queryArgs...)
 		Size:   size,
 		Items:  items,
 	}, nil
+}
+
+func (r *Repository) ListTagRebuildTaskItems(ctx context.Context, taskID int64, statusFilter string) ([]domain.TagRebuildTaskItem, error) {
+	whereSQL, args := buildTagRebuildTaskItemFilter(taskID, statusFilter)
+
+	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
+SELECT user_id, status, error_message, updated_at
+FROM %s`+whereSQL+`
+ORDER BY row_no ASC`, tagRebuildTaskItemTable), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]domain.TagRebuildTaskItem, 0)
+	for rows.Next() {
+		var item domain.TagRebuildTaskItem
+		var errorMessage sql.NullString
+		if err := rows.Scan(&item.UserID, &item.Status, &errorMessage, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if errorMessage.Valid {
+			item.Error = errorMessage.String
+		}
+		items = append(items, item)
+	}
+
+	return items, rows.Err()
 }
 
 func (r *Repository) upsertDailyStats(ctx context.Context, tx *sql.Tx, userID int64, sentAt time.Time, slot string, isAuth bool) error {
@@ -1080,6 +1254,8 @@ func normalizeTagRebuildTaskStatus(status string) string {
 		return "running"
 	case "failed":
 		return "failed"
+	case "cancelled":
+		return "cancelled"
 	default:
 		return "completed"
 	}
@@ -1091,6 +1267,8 @@ func normalizeTagRebuildItemStatus(status string) string {
 		return "success"
 	case "failed":
 		return "failed"
+	case "cancelled":
+		return "cancelled"
 	default:
 		return ""
 	}

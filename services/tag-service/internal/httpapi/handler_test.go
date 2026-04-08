@@ -325,7 +325,24 @@ func (stubTagService) RebuildTagsBatch(_ context.Context, request domain.TagRebu
 		Requested: len(request.UserIDs),
 		Succeeded: 0,
 		Failed:    0,
+		Cancelled: 0,
 		UserIDs:   request.UserIDs,
+	}, nil
+}
+
+func (stubTagService) GetTagRebuildTaskStats(context.Context, domain.TagRebuildTaskStatsRequest) (*domain.TagRebuildTaskStatsResponse, error) {
+	return &domain.TagRebuildTaskStatsResponse{
+		TotalTasks:     2,
+		PendingTasks:   0,
+		RunningTasks:   0,
+		CompletedTasks: 1,
+		FailedTasks:    0,
+		CancelledTasks: 1,
+		TotalRequested: 4,
+		TotalSucceeded: 2,
+		TotalFailed:    0,
+		TotalCancelled: 2,
+		SuccessRate:    0.5,
 	}, nil
 }
 
@@ -334,12 +351,27 @@ func (stubTagService) ListTagRebuildTasks(context.Context, domain.TagRebuildTask
 		Total: 1,
 		Page:  1,
 		Size:  20,
-		Items: []domain.TagRebuildTaskSummary{{TaskID: 11, Status: "completed", Scope: "explicit_user_ids", Actor: "ops"}},
+		Items: []domain.TagRebuildTaskSummary{{TaskID: 11, Status: "completed", Scope: "explicit_user_ids", Actor: "ops", Cancelled: 0}},
 	}, nil
 }
 
 func (stubTagService) GetTagRebuildTask(context.Context, int64) (*domain.TagRebuildTaskDetail, error) {
-	return &domain.TagRebuildTaskDetail{TaskID: 11, Status: "completed", Scope: "explicit_user_ids"}, nil
+	return &domain.TagRebuildTaskDetail{TaskID: 11, Status: "completed", Scope: "explicit_user_ids", Cancelled: 0}, nil
+}
+
+func (stubTagService) GetTagRebuildTaskFailuresPage(context.Context, int64, int, int) (*domain.TagRebuildTaskFailurePage, error) {
+	return &domain.TagRebuildTaskFailurePage{
+		TaskID: 11,
+		Status: "completed",
+		Total:  1,
+		Page:   1,
+		Size:   50,
+		Items:  []domain.TagRebuildTaskFailureItem{{UserID: 7, Error: "tag state not found"}},
+	}, nil
+}
+
+func (stubTagService) CancelTagRebuildTask(context.Context, int64, string) (*domain.TagRebuildTaskDetail, error) {
+	return &domain.TagRebuildTaskDetail{TaskID: 11, Status: "cancelled", Scope: "explicit_user_ids", Cancelled: 2}, nil
 }
 
 func (stubTagService) GetTagRebuildTaskItemsPage(context.Context, int64, int, int, string) (*domain.TagRebuildTaskItemPage, error) {
@@ -350,6 +382,13 @@ func (stubTagService) GetTagRebuildTaskItemsPage(context.Context, int64, int, in
 		Page:   1,
 		Size:   100,
 		Items:  []domain.TagRebuildTaskItem{{UserID: 7, Status: "success"}},
+	}, nil
+}
+
+func (stubTagService) ExportTagRebuildTaskCSV(context.Context, int64, string) (*domain.TagRebuildExport, error) {
+	return &domain.TagRebuildExport{
+		Filename: "tag-rebuild-task-11-failed.csv",
+		Content:  []byte("user_id,status,error,updated_at\n7,failed,tag state not found,2026-04-08T16:00:00+08:00\n"),
 	}, nil
 }
 
@@ -699,5 +738,77 @@ func TestHandleGetTagRebuildTaskItems(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), `"user_id":7`) {
 		t.Fatalf("expected item payload, got %s", recorder.Body.String())
+	}
+}
+
+func TestHandleGetTagRebuildTaskFailures(t *testing.T) {
+	t.Parallel()
+
+	handler := NewHandler(stubTagService{}, metrics.NewRegistry())
+	request := httptest.NewRequest(http.MethodGet, "/tags/rebuild/tasks/11/failures?page=1&size=10", nil)
+	recorder := httptest.NewRecorder()
+
+	handler.Routes().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), `"error":"tag state not found"`) {
+		t.Fatalf("expected failures payload, got %s", recorder.Body.String())
+	}
+}
+
+func TestHandleGetTagRebuildTaskStats(t *testing.T) {
+	t.Parallel()
+
+	handler := NewHandler(stubTagService{}, metrics.NewRegistry())
+	request := httptest.NewRequest(http.MethodGet, "/tags/rebuild/stats?actor=ops-console&scope=explicit_user_ids", nil)
+	recorder := httptest.NewRecorder()
+
+	handler.Routes().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), `"cancelled_tasks":1`) {
+		t.Fatalf("expected stats payload, got %s", recorder.Body.String())
+	}
+}
+
+func TestHandleCancelTagRebuildTask(t *testing.T) {
+	t.Parallel()
+
+	handler := NewHandler(stubTagService{}, metrics.NewRegistry())
+	request := httptest.NewRequest(http.MethodPost, "/tags/rebuild/tasks/11/cancel", nil)
+	request.Header.Set("X-Actor", "ops-console")
+	recorder := httptest.NewRecorder()
+
+	handler.Routes().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), `"status":"cancelled"`) {
+		t.Fatalf("expected cancelled payload, got %s", recorder.Body.String())
+	}
+}
+
+func TestHandleExportTagRebuildTask(t *testing.T) {
+	t.Parallel()
+
+	handler := NewHandler(stubTagService{}, metrics.NewRegistry())
+	request := httptest.NewRequest(http.MethodGet, "/tags/rebuild/tasks/11/export.csv?status=failed", nil)
+	recorder := httptest.NewRecorder()
+
+	handler.Routes().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recorder.Code)
+	}
+	if contentType := recorder.Header().Get("Content-Type"); !strings.Contains(contentType, "text/csv") {
+		t.Fatalf("expected csv content type, got %s", contentType)
+	}
+	if !strings.Contains(recorder.Body.String(), "user_id,status,error,updated_at") {
+		t.Fatalf("expected csv payload, got %s", recorder.Body.String())
 	}
 }

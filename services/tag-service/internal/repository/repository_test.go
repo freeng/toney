@@ -60,6 +60,18 @@ func TestBuildTagRebuildTaskItemFilter(t *testing.T) {
 	}
 }
 
+func TestBuildTagRebuildTaskItemFilterSupportsCancelled(t *testing.T) {
+	t.Parallel()
+
+	whereSQL, args := buildTagRebuildTaskItemFilter(7, "cancelled")
+	if !strings.Contains(whereSQL, "status = ?") {
+		t.Fatalf("expected status filter, got %s", whereSQL)
+	}
+	if len(args) != 2 || args[0] != int64(7) || args[1] != "cancelled" {
+		t.Fatalf("unexpected args: %+v", args)
+	}
+}
+
 func TestNormalizeTagRebuildTaskStatus(t *testing.T) {
 	t.Parallel()
 
@@ -71,6 +83,9 @@ func TestNormalizeTagRebuildTaskStatus(t *testing.T) {
 	}
 	if status := normalizeTagRebuildTaskStatus(" failed "); status != "failed" {
 		t.Fatalf("expected failed, got %s", status)
+	}
+	if status := normalizeTagRebuildTaskStatus(" cancelled "); status != "cancelled" {
+		t.Fatalf("expected cancelled, got %s", status)
 	}
 	if status := normalizeTagRebuildTaskStatus("something-else"); status != "completed" {
 		t.Fatalf("expected completed fallback, got %s", status)

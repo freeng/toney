@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -60,5 +61,66 @@ func TestNormalizeTagRebuildTaskListRequest(t *testing.T) {
 	}
 	if request.Page != 1 || request.Size != 20 {
 		t.Fatalf("expected default paging, got page=%d size=%d", request.Page, request.Size)
+	}
+}
+
+func TestNormalizeTagRebuildTaskStatsRequest(t *testing.T) {
+	t.Parallel()
+
+	from := time.Date(2026, 4, 1, 0, 0, 0, 0, time.Local)
+	to := time.Date(2026, 4, 8, 0, 0, 0, 0, time.Local)
+	request, err := normalizeTagRebuildTaskStatsRequest(domain.TagRebuildTaskStatsRequest{
+		Actor:       " ops ",
+		Status:      " CANCELLED ",
+		Scope:       " RECENT_ACTIVE_USERS ",
+		CreatedFrom: &from,
+		CreatedTo:   &to,
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if request.Actor != "ops" || request.Status != "cancelled" || request.Scope != "recent_active_users" {
+		t.Fatalf("unexpected normalized request: %+v", request)
+	}
+}
+
+func TestNormalizeTagRebuildItemStatusFilter(t *testing.T) {
+	t.Parallel()
+
+	status, err := normalizeTagRebuildItemStatusFilter(" cancelled ")
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if status != "cancelled" {
+		t.Fatalf("expected cancelled, got %s", status)
+	}
+}
+
+func TestNormalizeTagRebuildFailurePage(t *testing.T) {
+	t.Parallel()
+
+	page, size, err := normalizeTagRebuildFailurePage(0, 0)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if page != 1 || size != 50 {
+		t.Fatalf("expected default failure page, got page=%d size=%d", page, size)
+	}
+}
+
+func TestBuildTagRebuildCSV(t *testing.T) {
+	t.Parallel()
+
+	payload, err := buildTagRebuildCSV([]domain.TagRebuildTaskItem{
+		{UserID: 7, Status: "cancelled", Error: "task cancelled before execution", UpdatedAt: time.Date(2026, 4, 8, 16, 0, 0, 0, time.FixedZone("CST", 8*3600))},
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if !strings.Contains(string(payload), "user_id,status,error,updated_at") {
+		t.Fatalf("expected csv header, got %s", string(payload))
+	}
+	if !strings.Contains(string(payload), "cancelled") {
+		t.Fatalf("expected cancelled row, got %s", string(payload))
 	}
 }

@@ -44,7 +44,7 @@
 - `profile-service` 支持用 `PROFILE_SERVICE_ENABLE_*` 开关控制后台循环，便于做隔离验证和发布校验。
 - `PROFILE_SERVICE_TAG_SERVICE_BASE_URL` 用于让 `profile-service` 从 `tag-service` 拉取标签与统计状态。
 - `tag-service` 现在使用独立的 `tag_service_*` 表保存标签、证据、统计和消息事件。
-- `tag-service` 现在支持批量标签重算任务：`POST /tags/rebuild`、`GET /tags/rebuild/tasks`、`GET /tags/rebuild/tasks/{taskId}`、`GET /tags/rebuild/tasks/{taskId}/items`。
+- `tag-service` 现在支持批量标签重算任务：`POST /tags/rebuild`、`GET /tags/rebuild/stats`、`GET /tags/rebuild/tasks`、`GET /tags/rebuild/tasks/{taskId}`、`GET /tags/rebuild/tasks/{taskId}/failures`、`POST /tags/rebuild/tasks/{taskId}/cancel`、`GET /tags/rebuild/tasks/{taskId}/items`、`GET /tags/rebuild/tasks/{taskId}/export.csv`。
 - `tag-service` 现在支持动态规则中心：`POST /tag-rules`、`GET /tag-rules`、`GET /tag-rules/{id}`、`PUT /tag-rules/{id}`、`POST /tag-rules/preview`、`POST /tag-rules/{id}/preview`、`POST /tag-rules/replay`、`POST /tag-rules/{id}/replay`、`POST /tag-rules/conflicts`、`POST /tag-rules/{id}/conflicts`、`POST /tag-rules/{id}/submit`、`POST /tag-rules/{id}/approve`、`POST /tag-rules/{id}/reject`、`POST /tag-rules/{id}/archive`、`POST /tag-rules/{id}/restore`、`POST /tag-rules/{id}/versions/{version}/rollback`、`GET /tag-rules/{id}/versions`、`GET /tag-rules/audit`。
 - 动态规则采用“草稿 -> 待审核 -> 已审批/已驳回”工作流，运行时只加载已审批且启用的版本。
 - 规则中心会记录创建、编辑、提审、审批、驳回、归档、恢复、回滚审计，可按规则或全局分页查询；也支持对草稿、历史版本和临时规则做样本预览、历史命中回放与上线前冲突检测。

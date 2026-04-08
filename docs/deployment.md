@@ -34,6 +34,7 @@ go run ./cmd/migrate -service profile-service
 - `tag-service` 的持久化已收敛到独立的 `tag_service_*` 表，不再依赖共享 `user_tag` / `profile_message_event` 表名。
 - `tag-service` 现在支持动态规则中心，规则草稿会写入 `tag_service_tag_rule`，各版本快照会写入 `tag_service_tag_rule_version`。
 - 规则动作审计会写入 `tag_service_tag_rule_audit_log`，可用于排查是谁创建、修改、提审、审批、归档了一条规则。
+- `tag-service` 的批量标签重算任务现在也支持统计、取消和 CSV 导出，可和 `profile-service` 的批量重建任务一起做统一运维。
 - 动态规则需要经过 `draft -> pending_review -> approved/rejected` 审批链路；运行时只会加载已审批且启用的版本。
 - 规则归档会把已审批版本立即下线，但不会清掉历史版本和审计记录。
 - 规则恢复会基于当前归档版本生成一版新的草稿；历史版本回滚会基于指定版本再生成一版新草稿，二者都需要重新提审后才会上线。

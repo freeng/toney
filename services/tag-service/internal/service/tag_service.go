@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -289,7 +291,86 @@ func (s *TagService) ListTagRebuildTasks(ctx context.Context, request domain.Tag
 	return s.repo.ListTagRebuildTasks(ctx, normalized)
 }
 
+func (s *TagService) GetTagRebuildTaskStats(ctx context.Context, request domain.TagRebuildTaskStatsRequest) (*domain.TagRebuildTaskStatsResponse, error) {
+	normalized, err := normalizeTagRebuildTaskStatsRequest(request)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.GetTagRebuildTaskStats(ctx, normalized)
+}
+
 func (s *TagService) GetTagRebuildTask(ctx context.Context, taskID int64) (*domain.TagRebuildTaskDetail, error) {
+	return s.repo.GetTagRebuildTask(ctx, taskID)
+}
+
+func (s *TagService) GetTagRebuildTaskFailuresPage(ctx context.Context, taskID int64, page, size int) (*domain.TagRebuildTaskFailurePage, error) {
+	page, size, err := normalizeTagRebuildFailurePage(page, size)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.GetTagRebuildTaskFailuresPage(ctx, taskID, page, size)
+}
+
+func (s *TagService) CancelTagRebuildTask(ctx context.Context, taskID int64, actor string) (*domain.TagRebuildTaskDetail, error) {
+	detail, err := s.repo.GetTagRebuildTask(ctx, taskID)
+	if err != nil || detail == nil {
+		return detail, err
+	}
+
+	switch detail.Status {
+	case "pending":
+		changed, err := s.repo.UpdateTagRebuildTaskStatus(ctx, taskID, "pending", "cancelled")
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			detail, err = s.repo.GetTagRebuildTask(ctx, taskID)
+			if err != nil || detail == nil {
+				return detail, err
+			}
+			if detail.Status != "running" {
+				return detail, nil
+			}
+			changed, err = s.repo.MarkTagRebuildTaskCancelled(ctx, taskID, "running", actor)
+			if err != nil {
+				return nil, err
+			}
+			if !changed {
+				return s.repo.GetTagRebuildTask(ctx, taskID)
+			}
+			break
+		}
+		if detail.Status != "running" {
+			response := domain.TagRebuildBatchResponse{
+				TaskID:           taskID,
+				Status:           "cancelled",
+				Scope:            detail.Scope,
+				Requested:        len(detail.UserIDs),
+				Cancelled:        len(detail.UserIDs),
+				UserIDs:          append([]int64{}, detail.UserIDs...),
+				CancelledUserIDs: append([]int64{}, detail.UserIDs...),
+				Failures:         []domain.TagRebuildBatchFailure{},
+			}
+			if err := s.repo.CompleteTagRebuildTask(ctx, taskID, response); err != nil {
+				return nil, err
+			}
+			s.recordTagRebuildCompletionMetrics(&response)
+			break
+		}
+	case "running":
+		changed, err := s.repo.MarkTagRebuildTaskCancelled(ctx, taskID, "running", actor)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return s.repo.GetTagRebuildTask(ctx, taskID)
+		}
+	case "completed", "failed", "cancelled":
+		return nil, errors.New("tag rebuild task is not cancellable")
+	default:
+		return nil, errors.New("unsupported tag rebuild task status")
+	}
+
 	return s.repo.GetTagRebuildTask(ctx, taskID)
 }
 
@@ -303,6 +384,39 @@ func (s *TagService) GetTagRebuildTaskItemsPage(ctx context.Context, taskID int6
 		return nil, err
 	}
 	return s.repo.GetTagRebuildTaskItemsPage(ctx, taskID, page, size, statusFilter)
+}
+
+func (s *TagService) ExportTagRebuildTaskCSV(ctx context.Context, taskID int64, statusFilter string) (*domain.TagRebuildExport, error) {
+	statusFilter, err := normalizeTagRebuildItemStatusFilter(statusFilter)
+	if err != nil {
+		return nil, err
+	}
+
+	detail, err := s.repo.GetTagRebuildTask(ctx, taskID)
+	if err != nil || detail == nil {
+		return nil, err
+	}
+	if detail.Status == "pending" || detail.Status == "running" {
+		return nil, errors.New("tag rebuild task is not finished")
+	}
+
+	items, err := s.repo.ListTagRebuildTaskItems(ctx, taskID, statusFilter)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := buildTagRebuildCSV(items)
+	if err != nil {
+		return nil, err
+	}
+
+	filename := fmt.Sprintf("tag-rebuild-task-%d.csv", taskID)
+	if statusFilter != "" {
+		filename = fmt.Sprintf("tag-rebuild-task-%d-%s.csv", taskID, statusFilter)
+	}
+	return &domain.TagRebuildExport{
+		Filename: filename,
+		Content:  payload,
+	}, nil
 }
 
 func (s *TagService) QueryUserIDs(ctx context.Context, request domain.TagUserQueryRequest) (*domain.TagUserQueryResponse, error) {
@@ -655,6 +769,13 @@ func (s *TagService) executeTagRebuildTask(ctx context.Context, taskID int64, us
 		if err != nil {
 			return nil, err
 		}
+		if status == "cancelled" {
+			remaining := append([]int64{}, userIDs[response.Succeeded+response.Failed:]...)
+			response.Status = "cancelled"
+			response.Cancelled = len(remaining)
+			response.CancelledUserIDs = remaining
+			break
+		}
 		if status != "running" {
 			return nil, fmt.Errorf("tag rebuild task is no longer running")
 		}
@@ -688,9 +809,12 @@ func (s *TagService) recordTagRebuildCompletionMetrics(response *domain.TagRebui
 		s.incMetric("tag_rebuild_tasks_completed_total")
 	case "failed":
 		s.incMetric("tag_rebuild_tasks_failed_total")
+	case "cancelled":
+		s.incMetric("tag_rebuild_tasks_cancelled_total")
 	}
 	s.addMetric("tag_rebuild_items_success_total", int64(response.Succeeded))
 	s.addMetric("tag_rebuild_items_failed_total", int64(response.Failed))
+	s.addMetric("tag_rebuild_items_cancelled_total", int64(response.Cancelled))
 }
 
 func normalizeTaskListPage(page, size int) (int, int, error) {
@@ -719,7 +843,7 @@ func normalizeTagRebuildTaskListRequest(request domain.TagRebuildTaskListRequest
 	request.Size = size
 
 	switch request.Status {
-	case "", "pending", "running", "completed", "failed":
+	case "", "pending", "running", "completed", "failed", "cancelled":
 	default:
 		return domain.TagRebuildTaskListRequest{}, errors.New("unsupported status")
 	}
@@ -730,6 +854,27 @@ func normalizeTagRebuildTaskListRequest(request domain.TagRebuildTaskListRequest
 	}
 	if request.CreatedFrom != nil && request.CreatedTo != nil && request.CreatedFrom.After(*request.CreatedTo) {
 		return domain.TagRebuildTaskListRequest{}, errors.New("created_from must be <= created_to")
+	}
+	return request, nil
+}
+
+func normalizeTagRebuildTaskStatsRequest(request domain.TagRebuildTaskStatsRequest) (domain.TagRebuildTaskStatsRequest, error) {
+	request.Actor = strings.TrimSpace(request.Actor)
+	request.Status = strings.ToLower(strings.TrimSpace(request.Status))
+	request.Scope = strings.ToLower(strings.TrimSpace(request.Scope))
+
+	switch request.Status {
+	case "", "pending", "running", "completed", "failed", "cancelled":
+	default:
+		return domain.TagRebuildTaskStatsRequest{}, errors.New("unsupported status")
+	}
+	switch request.Scope {
+	case "", "explicit_user_ids", "recent_active_users":
+	default:
+		return domain.TagRebuildTaskStatsRequest{}, errors.New("unsupported scope")
+	}
+	if request.CreatedFrom != nil && request.CreatedTo != nil && request.CreatedFrom.After(*request.CreatedTo) {
+		return domain.TagRebuildTaskStatsRequest{}, errors.New("created_from must be <= created_to")
 	}
 	return request, nil
 }
@@ -764,6 +909,19 @@ func normalizeBatchRebuildRequest(request domain.TagRebuildBatchRequest, fallbac
 	return request, nil
 }
 
+func normalizeTagRebuildFailurePage(page, size int) (int, int, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 {
+		size = 50
+	}
+	if size > 200 {
+		return 0, 0, errors.New("size must be <= 200")
+	}
+	return page, size, nil
+}
+
 func normalizeTagRebuildItemPage(page, size int) (int, int, error) {
 	if page <= 0 {
 		page = 1
@@ -785,6 +943,8 @@ func normalizeTagRebuildItemStatusFilter(status string) (string, error) {
 		return "success", nil
 	case "failed":
 		return "failed", nil
+	case "cancelled":
+		return "cancelled", nil
 	default:
 		return "", errors.New("unsupported item status")
 	}
@@ -804,6 +964,32 @@ func (s *TagService) resolveBatchRebuildRequest(ctx context.Context, request dom
 		return domain.TagRebuildBatchRequest{}, nil, "", err
 	}
 	return normalized, response.UserIDs, "recent_active_users", nil
+}
+
+func buildTagRebuildCSV(items []domain.TagRebuildTaskItem) ([]byte, error) {
+	buffer := &bytes.Buffer{}
+	writer := csv.NewWriter(buffer)
+	if err := writer.Write([]string{"user_id", "status", "error", "updated_at"}); err != nil {
+		return nil, err
+	}
+
+	for _, item := range items {
+		row := []string{
+			fmt.Sprintf("%d", item.UserID),
+			item.Status,
+			item.Error,
+			item.UpdatedAt.Format(time.RFC3339),
+		}
+		if err := writer.Write(row); err != nil {
+			return nil, err
+		}
+	}
+
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
 }
 
 func normalizeTagUserQueryRequest(request domain.TagUserQueryRequest) (domain.TagUserQueryRequest, error) {

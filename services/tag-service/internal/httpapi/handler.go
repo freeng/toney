@@ -42,8 +42,12 @@ type tagServicer interface {
 	RebuildTags(ctx context.Context, userID int64) (*domain.TagState, error)
 	RebuildTagsBatch(ctx context.Context, request domain.TagRebuildBatchRequest, actor string) (*domain.TagRebuildBatchResponse, error)
 	ListTagRebuildTasks(ctx context.Context, request domain.TagRebuildTaskListRequest) (*domain.TagRebuildTaskListResponse, error)
+	GetTagRebuildTaskStats(ctx context.Context, request domain.TagRebuildTaskStatsRequest) (*domain.TagRebuildTaskStatsResponse, error)
 	GetTagRebuildTask(ctx context.Context, taskID int64) (*domain.TagRebuildTaskDetail, error)
+	GetTagRebuildTaskFailuresPage(ctx context.Context, taskID int64, page, size int) (*domain.TagRebuildTaskFailurePage, error)
+	CancelTagRebuildTask(ctx context.Context, taskID int64, actor string) (*domain.TagRebuildTaskDetail, error)
 	GetTagRebuildTaskItemsPage(ctx context.Context, taskID int64, page, size int, statusFilter string) (*domain.TagRebuildTaskItemPage, error)
+	ExportTagRebuildTaskCSV(ctx context.Context, taskID int64, statusFilter string) (*domain.TagRebuildExport, error)
 	QueryUserIDs(ctx context.Context, request domain.TagUserQueryRequest) (*domain.TagUserQueryResponse, error)
 	ListRecentActiveUserIDs(ctx context.Context, limit int) (*domain.RecentActiveUsersResponse, error)
 }
@@ -71,6 +75,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("/tag-state/users/recent", h.handleListRecentActiveUsers)
 	mux.HandleFunc("/tag-state/users/", h.handleGetTagState)
 	mux.HandleFunc("/tags/rebuild", h.handleBatchRebuildTags)
+	mux.HandleFunc("/tags/rebuild/stats", h.handleGetTagRebuildTaskStats)
 	mux.HandleFunc("/tags/rebuild/tasks", h.handleListTagRebuildTasks)
 	mux.HandleFunc("/tags/rebuild/tasks/", h.handleGetTagRebuildTask)
 	mux.HandleFunc("/tags/rebuild/", h.handleRebuildTags)
@@ -747,14 +752,34 @@ func (h *Handler) handleRebuildTags(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleGetTagRebuildTask(w http.ResponseWriter, r *http.Request) {
 	h.metrics.Inc("http_requests_total")
-	if r.Method != http.MethodGet {
-		httpx.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
+	actor := r.Header.Get("X-Actor")
+	if actor == "" {
+		actor = "anonymous"
 	}
 
 	path := strings.TrimPrefix(r.URL.Path, "/tags/rebuild/tasks/")
 	if strings.TrimSpace(path) == "" {
+		if r.Method != http.MethodGet {
+			httpx.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
 		h.handleListTagRebuildTasks(w, r)
+		return
+	}
+	if strings.HasSuffix(path, "/cancel") {
+		h.handleCancelTagRebuildTask(w, r, actor, strings.TrimSuffix(path, "/cancel"))
+		return
+	}
+	if r.Method != http.MethodGet {
+		httpx.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if strings.HasSuffix(path, "/export.csv") {
+		h.handleExportTagRebuildTask(w, r, strings.TrimSuffix(path, "/export.csv"))
+		return
+	}
+	if strings.HasSuffix(path, "/failures") {
+		h.handleGetTagRebuildTaskFailures(w, r, strings.TrimSuffix(path, "/failures"))
 		return
 	}
 	if strings.HasSuffix(path, "/items") {
@@ -779,6 +804,93 @@ func (h *Handler) handleGetTagRebuildTask(w http.ResponseWriter, r *http.Request
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, detail)
+}
+
+func (h *Handler) handleGetTagRebuildTaskFailures(w http.ResponseWriter, r *http.Request, taskIDRaw string) {
+	taskID, err := strconv.ParseInt(strings.TrimSuffix(taskIDRaw, "/"), 10, 64)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+
+	page, err := parsePositiveInt(r.URL.Query().Get("page"), 1)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid page")
+		return
+	}
+	size, err := parsePositiveInt(r.URL.Query().Get("size"), 50)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid size")
+		return
+	}
+
+	result, err := h.service.GetTagRebuildTaskFailuresPage(r.Context(), taskID, page, size)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if result == nil {
+		httpx.WriteError(w, http.StatusNotFound, "tag rebuild task not found")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleGetTagRebuildTaskStats(w http.ResponseWriter, r *http.Request) {
+	h.metrics.Inc("http_requests_total")
+	if r.Method != http.MethodGet {
+		httpx.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	request := domain.TagRebuildTaskStatsRequest{
+		Actor:  r.URL.Query().Get("actor"),
+		Status: r.URL.Query().Get("status"),
+		Scope:  r.URL.Query().Get("scope"),
+	}
+	createdFrom, err := parseOptionalTime(r.URL.Query().Get("created_from"), false)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid created_from")
+		return
+	}
+	createdTo, err := parseOptionalTime(r.URL.Query().Get("created_to"), true)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid created_to")
+		return
+	}
+	request.CreatedFrom = createdFrom
+	request.CreatedTo = createdTo
+
+	response, err := h.service.GetTagRebuildTaskStats(r.Context(), request)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) handleCancelTagRebuildTask(w http.ResponseWriter, r *http.Request, actor, taskIDRaw string) {
+	if r.Method != http.MethodPost {
+		httpx.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	taskID, err := strconv.ParseInt(strings.TrimSuffix(taskIDRaw, "/"), 10, 64)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+
+	result, err := h.service.CancelTagRebuildTask(r.Context(), taskID, actor)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if result == nil {
+		httpx.WriteError(w, http.StatusNotFound, "tag rebuild task not found")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, result)
 }
 
 func (h *Handler) handleGetTagRebuildTaskItems(w http.ResponseWriter, r *http.Request, taskIDRaw string) {
@@ -810,6 +922,29 @@ func (h *Handler) handleGetTagRebuildTaskItems(w http.ResponseWriter, r *http.Re
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleExportTagRebuildTask(w http.ResponseWriter, r *http.Request, taskIDRaw string) {
+	taskID, err := strconv.ParseInt(strings.TrimSuffix(taskIDRaw, "/"), 10, 64)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+
+	export, err := h.service.ExportTagRebuildTaskCSV(r.Context(), taskID, r.URL.Query().Get("status"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if export == nil {
+		httpx.WriteError(w, http.StatusNotFound, "tag rebuild task not found")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+export.Filename+"\"")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(export.Content)
 }
 
 func (h *Handler) handleQueryTagUsers(w http.ResponseWriter, r *http.Request) {

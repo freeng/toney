@@ -84,14 +84,38 @@ type TagRebuildBatchFailure struct {
 }
 
 type TagRebuildBatchResponse struct {
-	TaskID    int64                    `json:"task_id"`
-	Status    string                   `json:"status"`
-	Scope     string                   `json:"scope"`
-	Requested int                      `json:"requested"`
-	Succeeded int                      `json:"succeeded"`
-	Failed    int                      `json:"failed"`
-	UserIDs   []int64                  `json:"user_ids"`
-	Failures  []TagRebuildBatchFailure `json:"failures,omitempty"`
+	TaskID           int64                    `json:"task_id"`
+	Status           string                   `json:"status"`
+	Scope            string                   `json:"scope"`
+	Requested        int                      `json:"requested"`
+	Succeeded        int                      `json:"succeeded"`
+	Failed           int                      `json:"failed"`
+	Cancelled        int                      `json:"cancelled"`
+	UserIDs          []int64                  `json:"user_ids"`
+	CancelledUserIDs []int64                  `json:"cancelled_user_ids,omitempty"`
+	Failures         []TagRebuildBatchFailure `json:"failures,omitempty"`
+}
+
+type TagRebuildTaskStatsRequest struct {
+	Actor       string     `json:"actor,omitempty"`
+	Status      string     `json:"status,omitempty"`
+	Scope       string     `json:"scope,omitempty"`
+	CreatedFrom *time.Time `json:"created_from,omitempty"`
+	CreatedTo   *time.Time `json:"created_to,omitempty"`
+}
+
+type TagRebuildTaskStatsResponse struct {
+	TotalTasks     int     `json:"total_tasks"`
+	PendingTasks   int     `json:"pending_tasks"`
+	RunningTasks   int     `json:"running_tasks"`
+	CompletedTasks int     `json:"completed_tasks"`
+	FailedTasks    int     `json:"failed_tasks"`
+	CancelledTasks int     `json:"cancelled_tasks"`
+	TotalRequested int     `json:"total_requested"`
+	TotalSucceeded int     `json:"total_succeeded"`
+	TotalFailed    int     `json:"total_failed"`
+	TotalCancelled int     `json:"total_cancelled"`
+	SuccessRate    float64 `json:"success_rate"`
 }
 
 type TagRebuildTaskListRequest struct {
@@ -114,6 +138,7 @@ type TagRebuildTaskSummary struct {
 	Requested    int        `json:"requested"`
 	Succeeded    int        `json:"succeeded"`
 	Failed       int        `json:"failed"`
+	Cancelled    int        `json:"cancelled"`
 	StartedAt    *time.Time `json:"started_at,omitempty"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 	CreatedAt    time.Time  `json:"created_at"`
@@ -137,12 +162,28 @@ type TagRebuildTaskDetail struct {
 	Requested    int                    `json:"requested"`
 	Succeeded    int                    `json:"succeeded"`
 	Failed       int                    `json:"failed"`
+	Cancelled    int                    `json:"cancelled"`
 	Request      TagRebuildBatchRequest `json:"request"`
 	UserIDs      []int64                `json:"user_ids"`
 	StartedAt    *time.Time             `json:"started_at,omitempty"`
 	UpdatedAt    time.Time              `json:"updated_at"`
 	CreatedAt    time.Time              `json:"created_at"`
 	CompletedAt  *time.Time             `json:"completed_at,omitempty"`
+}
+
+type TagRebuildTaskFailureItem struct {
+	UserID    int64     `json:"user_id"`
+	Error     string    `json:"error"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type TagRebuildTaskFailurePage struct {
+	TaskID int64                       `json:"task_id"`
+	Status string                      `json:"status,omitempty"`
+	Total  int                         `json:"total"`
+	Page   int                         `json:"page"`
+	Size   int                         `json:"size"`
+	Items  []TagRebuildTaskFailureItem `json:"items"`
 }
 
 type TagRebuildTaskItem struct {
@@ -160,6 +201,11 @@ type TagRebuildTaskItemPage struct {
 	Page   int                  `json:"page"`
 	Size   int                  `json:"size"`
 	Items  []TagRebuildTaskItem `json:"items"`
+}
+
+type TagRebuildExport struct {
+	Filename string
+	Content  []byte
 }
 
 type TagRule struct {
