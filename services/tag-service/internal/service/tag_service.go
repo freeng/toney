@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rabbitmq/amqp091-go"
@@ -25,11 +27,32 @@ type TagService struct {
 	registry            *metrics.Registry
 	userTagRoutingKey   string
 	maintenanceInterval time.Duration
+	rebuildTaskTimeout  time.Duration
+	rebuildTaskMaxRetry int
+	batchRebuildLimit   int
+	tagRuleCacheTTL     time.Duration
+	tagRuleCacheMu      sync.RWMutex
+	tagRuleCacheAt      time.Time
+	tagRuleCache        []domain.TagRule
 }
 
-const defaultTagUserQueryLimit = 5000
+const (
+	defaultTagUserQueryLimit   = 5000
+	tagRebuildTaskPollInterval = time.Second
+	defaultTagRuleCacheTTL     = 30 * time.Second
+)
 
-func NewTagService(repo *repository.Repository, publisher *broker.Publisher, engine *rules.Engine, registry *metrics.Registry, userTagRoutingKey string, maintenanceInterval time.Duration) *TagService {
+func NewTagService(
+	repo *repository.Repository,
+	publisher *broker.Publisher,
+	engine *rules.Engine,
+	registry *metrics.Registry,
+	userTagRoutingKey string,
+	maintenanceInterval time.Duration,
+	rebuildTaskTimeout time.Duration,
+	rebuildTaskMaxRetry int,
+	batchRebuildLimit int,
+) *TagService {
 	return &TagService{
 		repo:                repo,
 		publisher:           publisher,
@@ -37,6 +60,10 @@ func NewTagService(repo *repository.Repository, publisher *broker.Publisher, eng
 		registry:            registry,
 		userTagRoutingKey:   userTagRoutingKey,
 		maintenanceInterval: maintenanceInterval,
+		rebuildTaskTimeout:  rebuildTaskTimeout,
+		rebuildTaskMaxRetry: rebuildTaskMaxRetry,
+		batchRebuildLimit:   batchRebuildLimit,
+		tagRuleCacheTTL:     defaultTagRuleCacheTTL,
 	}
 }
 
@@ -103,6 +130,70 @@ func (s *TagService) RunMaintenanceLoop(ctx context.Context, logger *slog.Logger
 	}
 }
 
+func (s *TagService) RunRebuildTaskLoop(ctx context.Context, logger *slog.Logger) {
+	ticker := time.NewTicker(tagRebuildTaskPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			requeued, failed, err := s.repo.RecoverStaleTagRebuildTasks(ctx, s.rebuildTaskTimeout, s.rebuildTaskMaxRetry, 20)
+			if err != nil {
+				logger.Error("recover stale tag rebuild tasks failed", "error", err)
+			} else if requeued > 0 || failed > 0 {
+				s.addMetric("tag_rebuild_tasks_requeued_total", int64(requeued))
+				s.addMetric("tag_rebuild_tasks_timeout_failed_total", int64(failed))
+				s.addMetric("tag_rebuild_tasks_failed_total", int64(failed))
+				logger.Info("recovered stale tag rebuild tasks", "requeued", requeued, "failed", failed)
+			}
+
+			taskIDs, err := s.repo.ListTagRebuildTaskIDsByStatus(ctx, "pending", 10)
+			if err != nil {
+				logger.Error("list pending tag rebuild tasks failed", "error", err)
+				continue
+			}
+			for _, taskID := range taskIDs {
+				claimed, err := s.repo.UpdateTagRebuildTaskStatus(ctx, taskID, "pending", "running")
+				if err != nil {
+					logger.Error("claim tag rebuild task failed", "task_id", taskID, "error", err)
+					continue
+				}
+				if !claimed {
+					continue
+				}
+				s.incMetric("tag_rebuild_tasks_claimed_total")
+
+				_, userIDs, scope, err := s.repo.GetTagRebuildTaskExecution(ctx, taskID)
+				if err != nil {
+					logger.Error("load tag rebuild task request failed", "task_id", taskID, "error", err)
+					if failErr := s.repo.FailTagRebuildTask(ctx, taskID, err.Error()); failErr == nil {
+						s.incMetric("tag_rebuild_tasks_failed_total")
+					}
+					continue
+				}
+				if scope == "" {
+					if failErr := s.repo.FailTagRebuildTask(ctx, taskID, "tag rebuild task not found"); failErr == nil {
+						s.incMetric("tag_rebuild_tasks_failed_total")
+					}
+					continue
+				}
+
+				response, err := s.executeTagRebuildTask(ctx, taskID, userIDs, scope)
+				if err != nil {
+					logger.Error("execute tag rebuild task failed", "task_id", taskID, "error", err)
+					if failErr := s.repo.FailTagRebuildTask(ctx, taskID, err.Error()); failErr == nil {
+						s.incMetric("tag_rebuild_tasks_failed_total")
+					}
+					continue
+				}
+				s.recordTagRebuildCompletionMetrics(response)
+			}
+		}
+	}
+}
+
 func (s *TagService) GetTagsByUserID(ctx context.Context, userID int64) ([]domain.UserTag, error) {
 	return s.repo.ListActiveTags(ctx, userID)
 }
@@ -120,7 +211,10 @@ func (s *TagService) RebuildTags(ctx context.Context, userID int64) (*domain.Tag
 		return nil, err
 	}
 	for _, event := range eventsToReplay {
-		result := s.engine.Evaluate(event)
+		result, err := s.evaluateMessage(ctx, event)
+		if err != nil {
+			return nil, err
+		}
 		if err := s.repo.ReplayMessage(ctx, event, result); err != nil {
 			return nil, err
 		}
@@ -143,6 +237,72 @@ func (s *TagService) RebuildTags(ctx context.Context, userID int64) (*domain.Tag
 	}
 	s.incMetric("rebuild_requests_total")
 	return state, nil
+}
+
+func (s *TagService) RebuildTagsBatch(ctx context.Context, request domain.TagRebuildBatchRequest, actor string) (*domain.TagRebuildBatchResponse, error) {
+	normalized, userIDs, scope, err := s.resolveBatchRebuildRequest(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+
+	if normalized.Async {
+		taskID, err := s.repo.CreateTagRebuildTask(ctx, actor, scope, normalized, userIDs, "pending")
+		if err != nil {
+			return nil, err
+		}
+		s.incMetric("tag_rebuild_tasks_created_total")
+		return &domain.TagRebuildBatchResponse{
+			TaskID:    taskID,
+			Status:    "pending",
+			Scope:     scope,
+			Requested: len(userIDs),
+			Succeeded: 0,
+			Failed:    0,
+			UserIDs:   append([]int64{}, userIDs...),
+			Failures:  []domain.TagRebuildBatchFailure{},
+		}, nil
+	}
+
+	taskID, err := s.repo.CreateTagRebuildTask(ctx, actor, scope, normalized, userIDs, "running")
+	if err != nil {
+		return nil, err
+	}
+	s.incMetric("tag_rebuild_tasks_created_total")
+
+	response, err := s.executeTagRebuildTask(ctx, taskID, userIDs, scope)
+	if err != nil {
+		if failErr := s.repo.FailTagRebuildTask(ctx, taskID, err.Error()); failErr != nil {
+			return nil, errors.Join(err, failErr)
+		}
+		s.incMetric("tag_rebuild_tasks_failed_total")
+		return nil, err
+	}
+	s.recordTagRebuildCompletionMetrics(response)
+	return response, nil
+}
+
+func (s *TagService) ListTagRebuildTasks(ctx context.Context, request domain.TagRebuildTaskListRequest) (*domain.TagRebuildTaskListResponse, error) {
+	normalized, err := normalizeTagRebuildTaskListRequest(request)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListTagRebuildTasks(ctx, normalized)
+}
+
+func (s *TagService) GetTagRebuildTask(ctx context.Context, taskID int64) (*domain.TagRebuildTaskDetail, error) {
+	return s.repo.GetTagRebuildTask(ctx, taskID)
+}
+
+func (s *TagService) GetTagRebuildTaskItemsPage(ctx context.Context, taskID int64, page, size int, statusFilter string) (*domain.TagRebuildTaskItemPage, error) {
+	page, size, err := normalizeTagRebuildItemPage(page, size)
+	if err != nil {
+		return nil, err
+	}
+	statusFilter, err = normalizeTagRebuildItemStatusFilter(statusFilter)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.GetTagRebuildTaskItemsPage(ctx, taskID, page, size, statusFilter)
 }
 
 func (s *TagService) QueryUserIDs(ctx context.Context, request domain.TagUserQueryRequest) (*domain.TagUserQueryResponse, error) {
@@ -187,7 +347,10 @@ func (s *TagService) handleDelivery(ctx context.Context, delivery amqp091.Delive
 		return err
 	}
 
-	result := s.engine.Evaluate(event)
+	result, err := s.evaluateMessage(ctx, event)
+	if err != nil {
+		return err
+	}
 	duplicate, err := s.repo.ProcessMessage(ctx, event, result)
 	if err != nil {
 		return err
@@ -473,6 +636,174 @@ func scoreByActivity(level string) float64 {
 
 func formatInt(value int) string {
 	return fmt.Sprintf("%d", value)
+}
+
+func (s *TagService) executeTagRebuildTask(ctx context.Context, taskID int64, userIDs []int64, scope string) (*domain.TagRebuildBatchResponse, error) {
+	response := &domain.TagRebuildBatchResponse{
+		TaskID:    taskID,
+		Status:    "completed",
+		Scope:     scope,
+		Requested: len(userIDs),
+		Succeeded: 0,
+		Failed:    0,
+		UserIDs:   append([]int64{}, userIDs...),
+		Failures:  make([]domain.TagRebuildBatchFailure, 0),
+	}
+
+	for _, userID := range userIDs {
+		status, err := s.repo.GetTagRebuildTaskStatus(ctx, taskID)
+		if err != nil {
+			return nil, err
+		}
+		if status != "running" {
+			return nil, fmt.Errorf("tag rebuild task is no longer running")
+		}
+
+		state, err := s.RebuildTags(ctx, userID)
+		if err != nil {
+			response.Failed++
+			response.Failures = append(response.Failures, domain.TagRebuildBatchFailure{UserID: userID, Error: err.Error()})
+			continue
+		}
+		if state == nil {
+			response.Failed++
+			response.Failures = append(response.Failures, domain.TagRebuildBatchFailure{UserID: userID, Error: "tag state not found"})
+			continue
+		}
+		response.Succeeded++
+	}
+
+	if err := s.repo.CompleteTagRebuildTask(ctx, taskID, *response); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
+func (s *TagService) recordTagRebuildCompletionMetrics(response *domain.TagRebuildBatchResponse) {
+	if response == nil {
+		return
+	}
+	switch response.Status {
+	case "completed":
+		s.incMetric("tag_rebuild_tasks_completed_total")
+	case "failed":
+		s.incMetric("tag_rebuild_tasks_failed_total")
+	}
+	s.addMetric("tag_rebuild_items_success_total", int64(response.Succeeded))
+	s.addMetric("tag_rebuild_items_failed_total", int64(response.Failed))
+}
+
+func normalizeTaskListPage(page, size int) (int, int, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 {
+		size = 20
+	}
+	if size > 200 {
+		return 0, 0, errors.New("size must be <= 200")
+	}
+	return page, size, nil
+}
+
+func normalizeTagRebuildTaskListRequest(request domain.TagRebuildTaskListRequest) (domain.TagRebuildTaskListRequest, error) {
+	request.Actor = strings.TrimSpace(request.Actor)
+	request.Status = strings.ToLower(strings.TrimSpace(request.Status))
+	request.Scope = strings.ToLower(strings.TrimSpace(request.Scope))
+
+	page, size, err := normalizeTaskListPage(request.Page, request.Size)
+	if err != nil {
+		return domain.TagRebuildTaskListRequest{}, err
+	}
+	request.Page = page
+	request.Size = size
+
+	switch request.Status {
+	case "", "pending", "running", "completed", "failed":
+	default:
+		return domain.TagRebuildTaskListRequest{}, errors.New("unsupported status")
+	}
+	switch request.Scope {
+	case "", "explicit_user_ids", "recent_active_users":
+	default:
+		return domain.TagRebuildTaskListRequest{}, errors.New("unsupported scope")
+	}
+	if request.CreatedFrom != nil && request.CreatedTo != nil && request.CreatedFrom.After(*request.CreatedTo) {
+		return domain.TagRebuildTaskListRequest{}, errors.New("created_from must be <= created_to")
+	}
+	return request, nil
+}
+
+func normalizeBatchRebuildRequest(request domain.TagRebuildBatchRequest, fallbackLimit int) (domain.TagRebuildBatchRequest, error) {
+	seen := make(map[int64]struct{}, len(request.UserIDs))
+	userIDs := make([]int64, 0, len(request.UserIDs))
+	for _, userID := range request.UserIDs {
+		if userID <= 0 {
+			continue
+		}
+		if _, ok := seen[userID]; ok {
+			continue
+		}
+		seen[userID] = struct{}{}
+		userIDs = append(userIDs, userID)
+	}
+	request.UserIDs = userIDs
+
+	if request.Limit <= 0 {
+		request.Limit = fallbackLimit
+	}
+	if request.Limit <= 0 {
+		request.Limit = 100
+	}
+	if request.Limit > 1000 {
+		return domain.TagRebuildBatchRequest{}, errors.New("limit must be <= 1000")
+	}
+	if len(request.UserIDs) == 0 && request.Limit <= 0 {
+		return domain.TagRebuildBatchRequest{}, errors.New("limit is required")
+	}
+	return request, nil
+}
+
+func normalizeTagRebuildItemPage(page, size int) (int, int, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 {
+		size = 100
+	}
+	if size > 200 {
+		return 0, 0, errors.New("size must be <= 200")
+	}
+	return page, size, nil
+}
+
+func normalizeTagRebuildItemStatusFilter(status string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "":
+		return "", nil
+	case "success":
+		return "success", nil
+	case "failed":
+		return "failed", nil
+	default:
+		return "", errors.New("unsupported item status")
+	}
+}
+
+func (s *TagService) resolveBatchRebuildRequest(ctx context.Context, request domain.TagRebuildBatchRequest) (domain.TagRebuildBatchRequest, []int64, string, error) {
+	normalized, err := normalizeBatchRebuildRequest(request, s.batchRebuildLimit)
+	if err != nil {
+		return domain.TagRebuildBatchRequest{}, nil, "", err
+	}
+	if len(normalized.UserIDs) > 0 {
+		return normalized, normalized.UserIDs, "explicit_user_ids", nil
+	}
+
+	response, err := s.ListRecentActiveUserIDs(ctx, normalized.Limit)
+	if err != nil {
+		return domain.TagRebuildBatchRequest{}, nil, "", err
+	}
+	return normalized, response.UserIDs, "recent_active_users", nil
 }
 
 func normalizeTagUserQueryRequest(request domain.TagUserQueryRequest) (domain.TagUserQueryRequest, error) {

@@ -70,6 +70,78 @@ func TestEvaluateEducationTheme(t *testing.T) {
 	assertHasTag(t, result.Tags, "biz_theme_education")
 }
 
+func TestEvaluateDynamicRule(t *testing.T) {
+	t.Parallel()
+
+	result := NewEngine().EvaluateDynamic(events.SmsMessageCreated{
+		MessageID: 5,
+		UserID:    11,
+		Phone:     "13800138004",
+		Content:   "【某平台】欢迎注册，验证码123456，请勿泄露。",
+		SentAt:    time.Date(2026, 4, 8, 9, 30, 0, 0, time.FixedZone("CST", 8*3600)),
+	}, []domain.TagRule{
+		{
+			ID:           21,
+			Name:         "register-auth",
+			Enabled:      true,
+			MatchMode:    "all",
+			Keywords:     []string{"注册"},
+			Platforms:    []string{"某平台"},
+			TimeSlots:    []string{"morning"},
+			RequiresCode: true,
+			MarkAsAuth:   true,
+			TagCode:      "intent_register",
+			TagValue:     "true",
+			Score:        0.93,
+			Confidence:   0.86,
+			Source:       "rule_center",
+			TTLHours:     24,
+		},
+	})
+
+	if !result.IsAuth {
+		t.Fatal("expected dynamic rule to mark message as auth")
+	}
+	assertHasTagValue(t, result.Tags, "intent_register", "true")
+	if len(result.Evidences) != 1 {
+		t.Fatalf("expected one evidence, got %+v", result.Evidences)
+	}
+	if result.Tags[0].ExpiresAt == nil {
+		t.Fatal("expected dynamic tag ttl to set expires_at")
+	}
+}
+
+func TestEvaluateDynamicRuleRespectsExcludeKeyword(t *testing.T) {
+	t.Parallel()
+
+	result := NewEngine().EvaluateDynamic(events.SmsMessageCreated{
+		MessageID: 6,
+		UserID:    12,
+		Phone:     "13800138005",
+		Content:   "【某平台】支付成功，但这是一条测试短信。",
+		SentAt:    time.Date(2026, 4, 8, 14, 0, 0, 0, time.FixedZone("CST", 8*3600)),
+	}, []domain.TagRule{
+		{
+			ID:              22,
+			Name:            "payment-without-test",
+			Enabled:         true,
+			MatchMode:       "any",
+			Keywords:        []string{"支付成功"},
+			ExcludeKeywords: []string{"测试"},
+			TagCode:         "intent_payment",
+			TagValue:        "true",
+			Score:           0.9,
+			Confidence:      0.8,
+			Source:          "rule_center",
+			TTLHours:        72,
+		},
+	})
+
+	if len(result.Tags) != 0 {
+		t.Fatalf("expected excluded rule to skip match, got %+v", result.Tags)
+	}
+}
+
 func assertHasTag(t *testing.T, tags []domain.UserTag, tagCode string) {
 	t.Helper()
 	for _, tag := range tags {

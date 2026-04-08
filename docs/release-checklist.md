@@ -5,6 +5,7 @@
 - 确认 MySQL、Redis、RabbitMQ 已启动
 - 确认 `.env` 中的 MySQL、Redis、RabbitMQ 连接信息正确
 - 确认 `user-service`、`message-service`、`tag-service`、`profile-service` 都能启动并返回 `/healthz`
+- 确认 4 个服务的 `/readyz` 也返回 `200`
 
 ## 2. 迁移与构建
 
@@ -47,8 +48,9 @@
 
 ## 7. 压测与运行观测
 
-- 执行 `./scripts/load-sample.ps1 -BaseUrl http://127.0.0.1:8082 -Count 100`
+- 执行 `./scripts/load-check.ps1 -MessageService http://127.0.0.1:8082 -TagService http://127.0.0.1:8084 -ProfileService http://127.0.0.1:8083 -Count 100 -OutputPath .\tmp\load-check.json`
 - 记录 `message-service/metrics` 的 `http_requests_total`
+- 记录 `tag-service/metrics` 的 `consumer_messages_total`、`consumer_failures_total`、`publisher_messages_total`
 - 记录 `profile-service/metrics` 的 `consumer_messages_total` 和 `consumer_failures_total`
 - 记录 `profile-service/metrics` 的 `segment_tasks_created_total`、`segment_tasks_completed_total`
 - 记录 `profile-service/metrics` 的 `profile_rebuild_tasks_created_total`、`profile_rebuild_tasks_completed_total`
@@ -59,6 +61,8 @@
 
 - 推荐直接执行 `./scripts/release-check.ps1`
 - 如需留档，建议执行 `./scripts/release-check.ps1 -OutputPath .\tmp\release-check.json`
+- 建议额外保留 `./scripts/load-check.ps1` 的结果文件：`.\\tmp\\load-check.json`
+- 建议额外保留 `./scripts/ops-report.ps1` 的结果文件：`.\\tmp\\ops-report.json`
 - 如需演示环境，建议执行 `./scripts/seed-demo-data.ps1 -OutputPath .\tmp\seed-demo-data.json`
 - 保存本次 `.env` 的非敏感配置摘要
 - 保存脚本输出：`smoke.ps1`、`acceptance.ps1`、`verify-replay.ps1`

@@ -17,7 +17,11 @@ type Config struct {
 	UserTagChangedRoutingKey string
 	EnableConsumer           bool
 	EnableMaintenanceLoop    bool
+	EnableRebuildTaskLoop    bool
 	MaintenanceInterval      time.Duration
+	RebuildTaskTimeout       time.Duration
+	RebuildTaskMaxRetries    int
+	BatchRebuildDefaultLimit int
 }
 
 func Load() Config {
@@ -31,6 +35,10 @@ func Load() Config {
 		UserTagChangedRoutingKey: events.UserTagChangedRoutingKey,
 		EnableConsumer:           config.GetBool("TAG_SERVICE_ENABLE_CONSUMER", true),
 		EnableMaintenanceLoop:    config.GetBool("TAG_SERVICE_ENABLE_MAINTENANCE_LOOP", true),
+		EnableRebuildTaskLoop:    config.GetBool("TAG_SERVICE_ENABLE_REBUILD_TASK_LOOP", true),
 		MaintenanceInterval:      config.GetDuration("TAG_SERVICE_MAINTENANCE_INTERVAL", time.Minute),
+		RebuildTaskTimeout:       config.GetDuration("TAG_SERVICE_REBUILD_TASK_TIMEOUT", 10*time.Minute),
+		RebuildTaskMaxRetries:    config.GetInt("TAG_SERVICE_REBUILD_TASK_MAX_RETRIES", 3),
+		BatchRebuildDefaultLimit: config.GetInt("TAG_SERVICE_BATCH_REBUILD_DEFAULT_LIMIT", 100),
 	}
 }

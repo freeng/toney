@@ -4,13 +4,18 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"time"
 
 	"user_persona/internal/platform/broker"
 	"user_persona/internal/platform/cache"
 	"user_persona/internal/platform/db"
 	"user_persona/internal/platform/envfile"
+	"user_persona/internal/platform/httpserver"
 	"user_persona/internal/platform/logging"
 	"user_persona/internal/platform/metrics"
+	"user_persona/internal/platform/ready"
 	profileconfig "user_persona/services/profile-service/internal/config"
 	"user_persona/services/profile-service/internal/httpapi"
 	"user_persona/services/profile-service/internal/profilecache"
@@ -24,6 +29,8 @@ func main() {
 	if err := envfile.Load(".env"); err != nil {
 		log.Fatal(err)
 	}
+	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
 	cfg := profileconfig.Load()
 	logger := logging.New("profile-service")
@@ -65,22 +72,30 @@ func main() {
 		cfg.BatchRebuildDefaultLimit,
 	)
 	handler := httpapi.NewHandler(appService, registry)
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/readyz", ready.NewHandler("profile-service", 2*time.Second, map[string]ready.Check{
+		"mysql":        ready.DBCheck(database),
+		"redis":        ready.RedisCheck(redisClient),
+		"rabbitmq":     ready.RabbitMQCheck(cfg.RabbitMQURL, 2*time.Second),
+		"user_service": ready.HTTPCheck(cfg.UserServiceBaseURL, 2*time.Second),
+		"tag_service":  ready.HTTPCheck(cfg.TagServiceBaseURL, 2*time.Second),
+	}))
+	rootMux.Handle("/", handler.Routes())
 
 	if cfg.EnableConsumer {
-		go appService.RunConsumer(context.Background(), consumer, logger)
+		go appService.RunConsumer(rootCtx, consumer, logger)
 	}
 	if cfg.EnableMaintenanceLoop {
-		go appService.RunMaintenanceLoop(context.Background(), logger)
+		go appService.RunMaintenanceLoop(rootCtx, logger)
 	}
 	if cfg.EnableSegmentTaskLoop {
-		go appService.RunSegmentTaskLoop(context.Background(), logger)
+		go appService.RunSegmentTaskLoop(rootCtx, logger)
 	}
 	if cfg.EnableProfileRebuildTaskLoop {
-		go appService.RunProfileRebuildTaskLoop(context.Background(), logger)
+		go appService.RunProfileRebuildTaskLoop(rootCtx, logger)
 	}
 
-	logger.Info("starting profile-service", "addr", cfg.HTTPAddr)
-	if err := http.ListenAndServe(cfg.HTTPAddr, handler.Routes()); err != nil {
+	if err := httpserver.Serve(rootCtx, logger, "profile-service", cfg.HTTPAddr, rootMux, 5*time.Second); err != nil {
 		log.Fatal(err)
 	}
 }

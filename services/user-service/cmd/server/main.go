@@ -1,13 +1,19 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"time"
 
 	"user_persona/internal/platform/db"
 	"user_persona/internal/platform/envfile"
+	"user_persona/internal/platform/httpserver"
 	"user_persona/internal/platform/logging"
 	"user_persona/internal/platform/metrics"
+	"user_persona/internal/platform/ready"
 	userconfig "user_persona/services/user-service/internal/config"
 	"user_persona/services/user-service/internal/httpapi"
 	"user_persona/services/user-service/internal/repository"
@@ -18,6 +24,8 @@ func main() {
 	if err := envfile.Load(".env"); err != nil {
 		log.Fatal(err)
 	}
+	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
 	cfg := userconfig.Load()
 	logger := logging.New("user-service")
@@ -32,9 +40,13 @@ func main() {
 	repo := repository.NewUserRepository(database)
 	appService := service.NewUserService(repo)
 	handler := httpapi.NewHandler(appService, registry)
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/readyz", ready.NewHandler("user-service", 2*time.Second, map[string]ready.Check{
+		"mysql": ready.DBCheck(database),
+	}))
+	rootMux.Handle("/", handler.Routes())
 
-	logger.Info("starting user-service", "addr", cfg.HTTPAddr)
-	if err := http.ListenAndServe(cfg.HTTPAddr, handler.Routes()); err != nil {
+	if err := httpserver.Serve(rootCtx, logger, "user-service", cfg.HTTPAddr, rootMux, 5*time.Second); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	neturl "net/url"
+	"strings"
+	"time"
 
 	"github.com/rabbitmq/amqp091-go"
 )
@@ -128,4 +132,22 @@ func (c *Consumer) Close() error {
 	}
 
 	return closeErr
+}
+
+func Ping(rawURL string, timeout time.Duration) error {
+	parsed, err := neturl.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return err
+	}
+
+	address := parsed.Host
+	if !strings.Contains(address, ":") {
+		address += ":5672"
+	}
+
+	connection, err := net.DialTimeout("tcp", address, timeout)
+	if err != nil {
+		return err
+	}
+	return connection.Close()
 }

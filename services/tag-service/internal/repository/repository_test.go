@@ -47,3 +47,32 @@ func TestBuildTagQueryWhereUsesAnyJoiner(t *testing.T) {
 		t.Fatalf("expected 6 args, got %d", len(args))
 	}
 }
+
+func TestBuildTagRebuildTaskItemFilter(t *testing.T) {
+	t.Parallel()
+
+	whereSQL, args := buildTagRebuildTaskItemFilter(7, "failed")
+	if !strings.Contains(whereSQL, "status = ?") {
+		t.Fatalf("expected status filter, got %s", whereSQL)
+	}
+	if len(args) != 2 || args[0] != int64(7) || args[1] != "failed" {
+		t.Fatalf("unexpected args: %+v", args)
+	}
+}
+
+func TestNormalizeTagRebuildTaskStatus(t *testing.T) {
+	t.Parallel()
+
+	if status := normalizeTagRebuildTaskStatus(" pending "); status != "pending" {
+		t.Fatalf("expected pending, got %s", status)
+	}
+	if status := normalizeTagRebuildTaskStatus(" running "); status != "running" {
+		t.Fatalf("expected running, got %s", status)
+	}
+	if status := normalizeTagRebuildTaskStatus(" failed "); status != "failed" {
+		t.Fatalf("expected failed, got %s", status)
+	}
+	if status := normalizeTagRebuildTaskStatus("something-else"); status != "completed" {
+		t.Fatalf("expected completed fallback, got %s", status)
+	}
+}

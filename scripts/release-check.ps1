@@ -24,30 +24,6 @@ function Assert-True {
   }
 }
 
-function Get-Metrics {
-  param([string]$BaseUrl)
-
-  return Invoke-RestMethod -Method GET -Uri "$BaseUrl/metrics"
-}
-
-function Get-MetricValue {
-  param(
-    [object]$Metrics,
-    [string]$Name
-  )
-
-  if ($null -eq $Metrics) {
-    return 0
-  }
-
-  $property = $Metrics.PSObject.Properties[$Name]
-  if ($null -eq $property) {
-    return 0
-  }
-
-  return [int64]$property.Value
-}
-
 function Wait-HttpOk {
   param(
     [string]$Uri,
@@ -172,40 +148,11 @@ try {
   }
 
   if (-not $SkipLoad -and $LoadCount -gt 0) {
-    $steps += Invoke-Step -Name "load-sample" -Script {
-      $messageBefore = Get-Metrics -BaseUrl $MessageService
-      $profileBefore = Get-Metrics -BaseUrl $ProfileService
-
-      & "$PSScriptRoot\\load-sample.ps1" -BaseUrl $MessageService -Count $LoadCount | Out-Null
-
-      $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-      do {
-        Start-Sleep -Milliseconds 500
-        $profileAfter = Get-Metrics -BaseUrl $ProfileService
-        $processed = (Get-MetricValue -Metrics $profileAfter -Name "consumer_messages_total") - (Get-MetricValue -Metrics $profileBefore -Name "consumer_messages_total")
-      } while ($processed -lt $LoadCount -and (Get-Date) -lt $deadline)
-
-      $messageAfter = Get-Metrics -BaseUrl $MessageService
-      $profileAfter = Get-Metrics -BaseUrl $ProfileService
-
-      $requestDelta = (Get-MetricValue -Metrics $messageAfter -Name "http_requests_total") - (Get-MetricValue -Metrics $messageBefore -Name "http_requests_total")
-      $consumerDelta = (Get-MetricValue -Metrics $profileAfter -Name "consumer_messages_total") - (Get-MetricValue -Metrics $profileBefore -Name "consumer_messages_total")
-      $consumerFailures = (Get-MetricValue -Metrics $profileAfter -Name "consumer_failures_total") - (Get-MetricValue -Metrics $profileBefore -Name "consumer_failures_total")
-
-      Assert-True ($requestDelta -ge $LoadCount) "message-service http_requests_total should increase"
-      Assert-True ($consumerDelta -ge 1) "profile-service consumer_messages_total should increase"
-      Assert-True ($consumerFailures -eq 0) "profile-service consumer_failures_total should not increase during load"
-
-      return [pscustomobject]@{
-        passed = $true
-        load_count = $LoadCount
-        consumer_lag_detected = ($consumerDelta -lt $LoadCount)
-        metrics_delta = [pscustomobject]@{
-          message_http_requests_total = $requestDelta
-          profile_consumer_messages_total = $consumerDelta
-          profile_consumer_failures_total = $consumerFailures
-        }
-      }
+    $steps += Invoke-Step -Name "load-check" -Script {
+      $raw = & "$PSScriptRoot\\load-check.ps1" -MessageService $MessageService -TagService $TagService -ProfileService $ProfileService -Count $LoadCount -TimeoutSeconds $TimeoutSeconds
+      $parsed = $raw | ConvertFrom-Json
+      Assert-True ($parsed.passed) "load-check should pass"
+      return $parsed
     }
   }
 
@@ -215,6 +162,11 @@ try {
       $raw = & "$PSScriptRoot\\verify-replay.ps1" -MessageService $MessageService -TagService $replayWorker.base_url -TimeoutSeconds $TimeoutSeconds
       return ($raw | ConvertFrom-Json)
     }
+  }
+
+  $steps += Invoke-Step -Name "ops-report" -Script {
+    $raw = & "$PSScriptRoot\\ops-report.ps1" -UserService $UserService -MessageService $MessageService -TagService $TagService -ProfileService $ProfileService
+    return ($raw | ConvertFrom-Json)
   }
 
   $result = [pscustomobject]@{

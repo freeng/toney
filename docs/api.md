@@ -385,3 +385,446 @@ GET /tag-state/users/recent?limit=100
 - 这是 `tag-service` 提供给 `profile-service` 的内部接口
 - 用于 `recent_active_users` 模式下的批量画像重建选人
 - 按最近短信时间倒序返回 `user_ids`
+
+## 21. 单用户标签重算
+
+```http
+POST /tags/rebuild/10001
+```
+
+说明：
+
+- 按 `tag-service_message_event` 中保存的历史短信事件重放标签
+- 会重建标签、证据、日统计，并重新发布 `UserTagChanged`
+
+## 22. 批量标签重算
+
+```http
+POST /tags/rebuild
+X-Actor: ops-console
+Content-Type: application/json
+```
+
+```json
+{
+  "user_ids": [10001, 10002],
+  "async": true
+}
+```
+
+或按最近活跃用户批量重算：
+
+```json
+{
+  "limit": 100,
+  "async": true
+}
+```
+
+说明：
+
+- 支持 `user_ids` 显式指定用户，或用 `limit` 选择最近活跃用户
+- `async=true` 时返回 `pending` 任务，后台循环会自动执行
+- 当前任务状态支持 `pending`、`running`、`completed`、`failed`
+
+## 23. 查询标签重算任务列表
+
+```http
+GET /tags/rebuild/tasks?actor=ops-console&status=completed&scope=explicit_user_ids&created_from=2026-04-01&created_to=2026-04-08&page=1&size=20
+```
+
+说明：
+
+- 支持按 `actor`、`status`、`scope`、`created_from`、`created_to` 过滤
+- `scope` 当前支持 `explicit_user_ids`、`recent_active_users`
+
+## 24. 查询标签重算任务详情
+
+```http
+GET /tags/rebuild/tasks/1
+```
+
+说明：
+
+- 返回任务的请求参数、目标 `user_ids`、重试次数和完成状态
+
+## 25. 查询标签重算任务明细
+
+```http
+GET /tags/rebuild/tasks/1/items?page=1&size=100&status=failed
+```
+
+说明：
+
+- `status` 可选，支持 `success`、`failed`
+- 用于查看每个用户在批量重算里的执行结果
+
+## 26. 创建动态标签规则
+
+```http
+POST /tag-rules
+Content-Type: application/json
+```
+
+```json
+{
+  "name": "tail-payment-reminder",
+  "description": "命中尾款提醒短信时补充支付意图",
+  "tag_code": "intent_payment",
+  "tag_value": "true",
+  "keywords": ["尾款", "补款"],
+  "match_mode": "any",
+  "priority": 150,
+  "score": 0.92,
+  "confidence": 0.84,
+  "source": "rule_center",
+  "ttl_hours": 168
+}
+```
+
+说明：
+
+- 当前支持关键词、排除关键词、正则、平台、时间段、验证码数字要求这几类匹配条件
+- `match_mode` 支持 `any`、`all`，用于控制 `keywords` 和 `regex_patterns` 内部的匹配方式
+- 至少要提供一类正向匹配条件
+- `tag_code` 必须已经存在于 `tag_service_tag_definition`
+- 规则创建后默认是 `draft`，不会立刻参与运行时计算
+- 响应会返回 `current_version=1`、`approved_version=0`
+
+## 27. 查询动态标签规则列表
+
+```http
+GET /tag-rules?enabled=true&tag_code=intent_payment
+```
+
+说明：
+
+- `enabled`、`tag_code` 都是可选过滤条件
+- `status` 也支持过滤，当前支持 `draft`、`pending_review`、`approved`、`rejected`
+- 结果按 `enabled desc, priority desc, id desc` 返回
+
+## 28. 查询动态标签规则详情
+
+```http
+GET /tag-rules/1
+```
+
+说明：
+
+- 返回完整规则定义，包括匹配条件、标签输出和运行参数
+
+## 29. 更新动态标签规则
+
+```http
+PUT /tag-rules/1
+Content-Type: application/json
+```
+
+```json
+{
+  "description": "命中尾款提醒或补款短信时补充支付意图",
+  "enabled": true,
+  "keywords": ["尾款", "补款", "尾款提醒"],
+  "priority": 160
+}
+```
+
+说明：
+
+- 当前更新接口支持“按已存在规则做覆盖式补全”，未传字段会沿用原规则已有值
+- 更新后会生成新的草稿版本，并保留之前的已审批版本继续在线
+
+## 30. 提交规则审核
+
+```http
+POST /tag-rules/1/submit
+X-Actor: ops-console
+```
+
+说明：
+
+- 只有存在草稿版本时才能提交审核
+- 提交后规则状态会变成 `pending_review`
+- 运行时仍继续使用上一版已审批版本
+
+## 31. 审批通过规则
+
+```http
+POST /tag-rules/1/approve
+X-Actor: reviewer-console
+Content-Type: application/json
+```
+
+```json
+{
+  "comment": "内容和标签定义已确认"
+}
+```
+
+说明：
+
+- 只有 `pending_review` 规则才能审批通过
+- 审批通过后，`approved_version` 会切到当前版本
+- 运行时缓存会失效，后续短信会按新审批版本参与计算
+
+## 32. 驳回规则
+
+```http
+POST /tag-rules/1/reject
+X-Actor: reviewer-console
+Content-Type: application/json
+```
+
+```json
+{
+  "comment": "关键词过宽，容易误伤"
+}
+```
+
+说明：
+
+- 驳回后当前草稿版本不会上线
+- 如果此前已有已审批版本，运行时会继续使用旧版本
+
+## 33. 查询规则版本历史
+
+```http
+GET /tag-rules/1/versions
+```
+
+说明：
+
+- 返回该规则所有版本快照，按 `version desc` 排序
+- 每个版本会返回 `status`、`actor`、`submitted_by`、`reviewed_by`、`review_comment`
+
+## 34. 归档规则
+
+```http
+POST /tag-rules/1/archive
+X-Actor: reviewer-console
+Content-Type: application/json
+```
+
+```json
+{
+  "comment": "规则已过时，执行归档下线"
+}
+```
+
+说明：
+
+- 归档会立即让这条规则退出运行时生效集合
+- 归档后 `status=archived`，`approved_version=0`
+- 历史版本和审计记录会保留，不会物理删除
+
+## 35. 查询规则审计列表
+
+```http
+GET /tag-rules/audit?rule_id=1&action=approve&page=1&size=20
+```
+
+说明：
+
+- 支持按 `rule_id`、`actor`、`action`、`created_from`、`created_to` 过滤
+- `action` 当前支持 `create`、`update`、`submit`、`approve`、`reject`、`archive`
+- 返回按 `created_at desc, id desc` 排序
+
+## 36. 查询单条规则审计
+
+```http
+GET /tag-rules/1/audit?page=1&size=20
+```
+
+说明：
+
+- 用于查看单条规则的完整操作轨迹
+- 返回字段包含 `version`、`action`、`actor`、`from_status`、`to_status`、`comment`、`payload`
+
+## 37. 恢复归档规则
+
+```http
+POST /tag-rules/1/restore
+X-Actor: reviewer-console
+Content-Type: application/json
+```
+
+```json
+{
+  "comment": "恢复到可编辑草稿"
+}
+```
+
+说明：
+
+- 只有 `archived` 规则才能恢复
+- 恢复会基于当前归档版本复制一版新的 `draft`
+- 恢复后的规则在再次 `submit + approve` 之前不会重新参与运行时计算
+
+## 38. 按历史版本回滚
+
+```http
+POST /tag-rules/1/versions/2/rollback
+X-Actor: reviewer-console
+Content-Type: application/json
+```
+
+```json
+{
+  "comment": "回滚到 version 2"
+}
+```
+
+说明：
+
+- 回滚不会直接覆盖线上版本，而是基于目标版本生成一版新的 `draft`
+- 新草稿仍需重新 `submit + approve`
+- 回滚动作会记录到规则审计中，`action=rollback`
+
+## 39. 预览临时规则草案
+
+```http
+POST /tag-rules/preview
+Content-Type: application/json
+```
+
+```json
+{
+  "content": "【某平台】注册验证码123456，请勿泄露。",
+  "sent_at": "2026-04-08T18:10:00+08:00",
+  "include_builtin": true,
+  "rule": {
+    "name": "register-preview",
+    "tag_code": "intent_register",
+    "tag_value": "true",
+    "keywords": ["注册"],
+    "requires_code": true,
+    "mark_as_auth": true
+  }
+}
+```
+
+说明：
+
+- 用于在真正创建规则前先做样本试跑
+- `rule` 字段必填，走和正式规则一致的校验
+- 不会落库、不写标签、不产生审计
+- `include_builtin=true` 时会额外返回内置规则结果和合并后的结果
+
+## 40. 预览已保存规则或历史版本
+
+```http
+POST /tag-rules/1/preview
+Content-Type: application/json
+```
+
+```json
+{
+  "version": 2,
+  "content": "【某平台】注册验证码123456，请勿泄露。",
+  "sent_at": "2026-04-08T18:12:00+08:00"
+}
+```
+
+说明：
+
+- `version` 可选；不传时默认预览当前版本，传了则预览指定历史版本
+- 可以预览 `draft`、`approved`、`rejected`、`archived` 等任意已保存版本
+- 预览结果会返回 `matched`、`preview.tags`、`preview.evidences`、`platform`、`time_slot`
+
+## 41. 回放临时规则效果
+
+```http
+POST /tag-rules/replay
+Content-Type: application/json
+```
+
+```json
+{
+  "limit": 200,
+  "sample_size": 20,
+  "include_builtin": true,
+  "rule": {
+    "name": "logistics-replay",
+    "tag_code": "biz_theme_logistics",
+    "tag_value": "high",
+    "keywords": ["发货"]
+  }
+}
+```
+
+说明：
+
+- 用于评估一条临时规则在历史短信样本上的潜在命中面
+- `limit` 默认 `200`，最大 `5000`
+- `sample_size` 默认 `20`，最大 `100`
+- 返回 `scanned`、`matched`、`matched_users`、`match_rate`、`platform_summary`、`time_slot_summary`
+- 样本结果只返回命中的短信样本，并会对手机号和验证码做脱敏
+
+## 42. 回放已保存规则或历史版本效果
+
+```http
+POST /tag-rules/1/replay
+Content-Type: application/json
+```
+
+```json
+{
+  "version": 2,
+  "limit": 200,
+  "sample_size": 20
+}
+```
+
+说明：
+
+- `version` 可选；不传时默认评估当前版本，传了则评估指定历史版本
+- 可用于比较当前草稿和历史已审批版本的潜在命中差异
+- 不会写标签、不改状态、不产生审计
+
+## 43. 检测临时规则冲突
+
+```http
+POST /tag-rules/conflicts
+Content-Type: application/json
+```
+
+```json
+{
+  "include_archived": false,
+  "rule": {
+    "name": "register-conflict-check",
+    "tag_code": "intent_register",
+    "tag_value": "true",
+    "keywords": ["注册"],
+    "requires_code": true
+  }
+}
+```
+
+说明：
+
+- 用于在创建规则前先做一轮重叠检查
+- `rule` 字段必填，走和正式规则一致的校验
+- 返回 `total`、`items[].severity`、`items[].overlap_score`、`items[].reasons`
+- 如果命中重叠，还会返回 `shared_keywords`、`shared_regex_patterns`、`shared_platforms`、`shared_time_slots`
+- `include_archived=true` 时会把已归档规则也纳入冲突分析
+
+## 44. 检测已保存规则或历史版本冲突
+
+```http
+POST /tag-rules/1/conflicts
+Content-Type: application/json
+```
+
+```json
+{
+  "version": 2,
+  "include_archived": false
+}
+```
+
+说明：
+
+- `version` 可选；不传时默认分析当前版本，传了则分析指定历史版本
+- 可用于在提审前检查当前草稿与线上规则是否存在高重叠
+- 返回项会按 `overlap_score desc` 排序，便于优先处理高冲突规则
