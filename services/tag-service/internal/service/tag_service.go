@@ -1,0 +1,514 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/rabbitmq/amqp091-go"
+
+	"user_persona/internal/contracts/events"
+	"user_persona/internal/platform/broker"
+	"user_persona/internal/platform/metrics"
+	"user_persona/services/tag-service/internal/domain"
+	"user_persona/services/tag-service/internal/repository"
+	"user_persona/services/tag-service/internal/rules"
+)
+
+type TagService struct {
+	repo                *repository.Repository
+	publisher           *broker.Publisher
+	engine              *rules.Engine
+	registry            *metrics.Registry
+	userTagRoutingKey   string
+	maintenanceInterval time.Duration
+}
+
+const defaultTagUserQueryLimit = 5000
+
+func NewTagService(repo *repository.Repository, publisher *broker.Publisher, engine *rules.Engine, registry *metrics.Registry, userTagRoutingKey string, maintenanceInterval time.Duration) *TagService {
+	return &TagService{
+		repo:                repo,
+		publisher:           publisher,
+		engine:              engine,
+		registry:            registry,
+		userTagRoutingKey:   userTagRoutingKey,
+		maintenanceInterval: maintenanceInterval,
+	}
+}
+
+func (s *TagService) RunConsumer(ctx context.Context, consumer *broker.Consumer, logger *slog.Logger) {
+	deliveries, err := consumer.Consume()
+	if err != nil {
+		logger.Error("start consumer failed", "error", err)
+		return
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case delivery, ok := <-deliveries:
+			if !ok {
+				return
+			}
+			if err := s.handleDelivery(ctx, delivery); err != nil {
+				logger.Error("process delivery failed", "error", err)
+				s.incMetric("consumer_failures_total")
+				_ = delivery.Nack(false, true)
+				continue
+			}
+			s.incMetric("consumer_messages_total")
+			_ = delivery.Ack(false)
+		}
+	}
+}
+
+func (s *TagService) RunMaintenanceLoop(ctx context.Context, logger *slog.Logger) {
+	ticker := time.NewTicker(s.maintenanceInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.incMetric("maintenance_runs_total")
+			userIDs, err := s.repo.CleanupExpiredTags(ctx, 200)
+			if err != nil {
+				s.incMetric("maintenance_failures_total")
+				logger.Error("cleanup expired tags failed", "error", err)
+				continue
+			}
+			s.addMetric("tag_cleanup_users_total", int64(len(userIDs)))
+			for _, userID := range userIDs {
+				if err := s.syncDerivedTags(ctx, userID); err != nil {
+					s.incMetric("maintenance_failures_total")
+					logger.Error("refresh derived tags after cleanup failed", "user_id", userID, "error", err)
+					continue
+				}
+				if err := s.publishUserTagChanged(ctx, events.UserTagChanged{
+					UserID:    userID,
+					Reason:    "tag_cleanup",
+					ChangedAt: time.Now(),
+				}); err != nil {
+					s.incMetric("publisher_failures_total")
+					logger.Error("publish cleanup event failed", "user_id", userID, "error", err)
+				}
+			}
+		}
+	}
+}
+
+func (s *TagService) GetTagsByUserID(ctx context.Context, userID int64) ([]domain.UserTag, error) {
+	return s.repo.ListActiveTags(ctx, userID)
+}
+
+func (s *TagService) GetTagState(ctx context.Context, userID int64) (*domain.TagState, error) {
+	return s.repo.GetTagState(ctx, userID)
+}
+
+func (s *TagService) RebuildTags(ctx context.Context, userID int64) (*domain.TagState, error) {
+	eventsToReplay, err := s.repo.ListMessageEventsByUserID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.ResetUserDerivedState(ctx, userID); err != nil {
+		return nil, err
+	}
+	for _, event := range eventsToReplay {
+		result := s.engine.Evaluate(event)
+		if err := s.repo.ReplayMessage(ctx, event, result); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := s.syncDerivedTags(ctx, userID); err != nil {
+		return nil, err
+	}
+
+	state, err := s.repo.GetTagState(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.publishUserTagChanged(ctx, events.UserTagChanged{
+		UserID:    userID,
+		Reason:    "manual_rebuild",
+		ChangedAt: time.Now(),
+	}); err != nil {
+		return nil, err
+	}
+	s.incMetric("rebuild_requests_total")
+	return state, nil
+}
+
+func (s *TagService) QueryUserIDs(ctx context.Context, request domain.TagUserQueryRequest) (*domain.TagUserQueryResponse, error) {
+	normalized, err := normalizeTagUserQueryRequest(request)
+	if err != nil {
+		return nil, err
+	}
+
+	userIDs, total, err := s.repo.QueryUserIDs(ctx, normalized)
+	if err != nil {
+		return nil, err
+	}
+
+	return &domain.TagUserQueryResponse{
+		Total:   total,
+		UserIDs: userIDs,
+	}, nil
+}
+
+func (s *TagService) ListRecentActiveUserIDs(ctx context.Context, limit int) (*domain.RecentActiveUsersResponse, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+
+	userIDs, err := s.repo.ListRecentActiveUserIDs(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	return &domain.RecentActiveUsersResponse{
+		Limit:   limit,
+		UserIDs: userIDs,
+	}, nil
+}
+
+func (s *TagService) handleDelivery(ctx context.Context, delivery amqp091.Delivery) error {
+	var event events.SmsMessageCreated
+	if err := json.Unmarshal(delivery.Body, &event); err != nil {
+		return err
+	}
+
+	result := s.engine.Evaluate(event)
+	duplicate, err := s.repo.ProcessMessage(ctx, event, result)
+	if err != nil {
+		return err
+	}
+	if duplicate {
+		return nil
+	}
+
+	if err := s.syncDerivedTags(ctx, event.UserID); err != nil {
+		return err
+	}
+
+	return s.publishUserTagChanged(ctx, events.UserTagChanged{
+		UserID:    event.UserID,
+		MessageID: event.MessageID,
+		Reason:    "message_processed",
+		ChangedAt: time.Now(),
+	})
+}
+
+func (s *TagService) publishUserTagChanged(ctx context.Context, event events.UserTagChanged) error {
+	if err := s.publisher.Publish(ctx, s.userTagRoutingKey, event); err != nil {
+		return err
+	}
+	s.incMetric("publisher_messages_total")
+	return nil
+}
+
+func (s *TagService) incMetric(name string) {
+	if s.registry == nil {
+		return
+	}
+	s.registry.Inc(name)
+}
+
+func (s *TagService) addMetric(name string, delta int64) {
+	if s.registry == nil {
+		return
+	}
+	s.registry.Add(name, delta)
+}
+
+func (s *TagService) syncDerivedTags(ctx context.Context, userID int64) error {
+	state, err := s.repo.GetTagState(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if state == nil || state.Stats == nil {
+		return nil
+	}
+
+	now := time.Now()
+	stats := state.Stats
+	activityLevel := classifyActivity(stats.MsgCount7D)
+	lastGapDays := int(now.Sub(stats.LastMessageAt).Hours() / 24)
+	if lastGapDays < 0 {
+		lastGapDays = 0
+	}
+	nightRatioHigh := isNightMessageRatioHigh(stats.NightMessageCount30D, stats.MsgCount30D)
+
+	if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+		UserID:     userID,
+		TagCode:    "message_activity_level",
+		TagValue:   activityLevel,
+		Score:      scoreByActivity(activityLevel),
+		Confidence: 0.95,
+		Source:     "aggregated",
+		IsPrimary:  true,
+		UpdatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+		UserID:     userID,
+		TagCode:    "msg_count_7d",
+		TagValue:   formatInt(stats.MsgCount7D),
+		Score:      1,
+		Confidence: 1,
+		Source:     "aggregated",
+		IsPrimary:  true,
+		UpdatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+		UserID:     userID,
+		TagCode:    "msg_count_30d",
+		TagValue:   formatInt(stats.MsgCount30D),
+		Score:      1,
+		Confidence: 1,
+		Source:     "aggregated",
+		IsPrimary:  true,
+		UpdatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+		UserID:     userID,
+		TagCode:    "message_days_30d",
+		TagValue:   formatInt(stats.MessageDays30D),
+		Score:      1,
+		Confidence: 1,
+		Source:     "aggregated",
+		IsPrimary:  true,
+		UpdatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+		UserID:     userID,
+		TagCode:    "last_message_gap_days",
+		TagValue:   formatInt(lastGapDays),
+		Score:      1,
+		Confidence: 1,
+		Source:     "aggregated",
+		IsPrimary:  true,
+		UpdatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	dominantSlot := state.Stats.DominantSlot
+	if dominantSlot == "" {
+		dominantSlot = "morning"
+	}
+	if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+		UserID:     userID,
+		TagCode:    "dominant_time_slot",
+		TagValue:   dominantSlot,
+		Score:      1,
+		Confidence: 0.9,
+		Source:     "aggregated",
+		IsPrimary:  true,
+		UpdatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	if nightRatioHigh {
+		if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+			UserID:     userID,
+			TagCode:    "night_message_ratio_high",
+			TagValue:   "true",
+			Score:      0.78,
+			Confidence: 0.8,
+			Source:     "aggregated",
+			IsPrimary:  true,
+			UpdatedAt:  now,
+		}); err != nil {
+			return err
+		}
+	} else {
+		if err := s.repo.DeleteTagCode(ctx, userID, "night_message_ratio_high"); err != nil {
+			return err
+		}
+	}
+
+	if stats.RecentAuthCount >= 5 {
+		expiresAt := now.Add(72 * time.Hour)
+		if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+			UserID:     userID,
+			TagCode:    "risk_high_verification_code_rate",
+			TagValue:   "true",
+			Score:      0.95,
+			Confidence: 0.9,
+			Source:     "aggregated",
+			IsPrimary:  true,
+			UpdatedAt:  now,
+			ExpiresAt:  &expiresAt,
+		}); err != nil {
+			return err
+		}
+	} else {
+		if err := s.repo.DeleteTagCode(ctx, userID, "risk_high_verification_code_rate"); err != nil {
+			return err
+		}
+	}
+
+	if stats.RecentAuthCount >= 3 && stats.RecentAuthPlatformCount >= 3 {
+		expiresAt := now.Add(72 * time.Hour)
+		if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+			UserID:     userID,
+			TagCode:    "risk_multi_platform_code",
+			TagValue:   "true",
+			Score:      0.93,
+			Confidence: 0.88,
+			Source:     "aggregated",
+			IsPrimary:  true,
+			UpdatedAt:  now,
+			ExpiresAt:  &expiresAt,
+		}); err != nil {
+			return err
+		}
+	} else {
+		if err := s.repo.DeleteTagCode(ctx, userID, "risk_multi_platform_code"); err != nil {
+			return err
+		}
+	}
+
+	if stats.DominantSlot == "night" && stats.NightMessageCount30D >= 3 && nightRatioHigh {
+		if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+			UserID:     userID,
+			TagCode:    "risk_abnormal_night",
+			TagValue:   "true",
+			Score:      0.82,
+			Confidence: 0.8,
+			Source:     "aggregated",
+			IsPrimary:  true,
+			UpdatedAt:  now,
+		}); err != nil {
+			return err
+		}
+	} else {
+		if err := s.repo.DeleteTagCode(ctx, userID, "risk_abnormal_night"); err != nil {
+			return err
+		}
+	}
+
+	stage := firstTagValue(state.Tags, "journey_stage")
+	if lastGapDays > 30 {
+		stage = "silent"
+	}
+	if stage == "" {
+		stage = "active"
+	}
+	if err := s.repo.ReplaceSingleTag(ctx, domain.UserTag{
+		UserID:     userID,
+		TagCode:    "journey_stage",
+		TagValue:   stage,
+		Score:      0.8,
+		Confidence: 0.75,
+		Source:     "aggregated",
+		IsPrimary:  true,
+		UpdatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func isNightMessageRatioHigh(nightCount, totalCount int) bool {
+	if totalCount < 4 {
+		return false
+	}
+	return nightCount*2 >= totalCount
+}
+
+func firstTagValue(tags []domain.UserTag, tagCode string) string {
+	for _, tag := range tags {
+		if tag.TagCode == tagCode {
+			return tag.TagValue
+		}
+	}
+	return ""
+}
+
+func classifyActivity(count int) string {
+	switch {
+	case count >= 10:
+		return "high"
+	case count >= 3:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+func scoreByActivity(level string) float64 {
+	switch level {
+	case "high":
+		return 1
+	case "medium":
+		return 0.7
+	default:
+		return 0.4
+	}
+}
+
+func formatInt(value int) string {
+	return fmt.Sprintf("%d", value)
+}
+
+func normalizeTagUserQueryRequest(request domain.TagUserQueryRequest) (domain.TagUserQueryRequest, error) {
+	if len(request.Conditions) == 0 {
+		return domain.TagUserQueryRequest{}, fmt.Errorf("conditions is required")
+	}
+
+	if strings.EqualFold(strings.TrimSpace(request.MatchType), "any") {
+		request.MatchType = "any"
+	} else {
+		request.MatchType = "all"
+	}
+	if request.Limit <= 0 {
+		request.Limit = defaultTagUserQueryLimit
+	}
+	if request.Limit > defaultTagUserQueryLimit {
+		request.Limit = defaultTagUserQueryLimit
+	}
+
+	for index, condition := range request.Conditions {
+		condition.TagCode = strings.TrimSpace(condition.TagCode)
+		condition.Op = strings.ToLower(strings.TrimSpace(condition.Op))
+		condition.Value = strings.TrimSpace(condition.Value)
+		for valueIndex, value := range condition.Values {
+			condition.Values[valueIndex] = strings.TrimSpace(value)
+		}
+		switch condition.Op {
+		case "eq", "in", "exists", "not_exists", "gt", "gte", "lt", "lte":
+		default:
+			return domain.TagUserQueryRequest{}, fmt.Errorf("unsupported op")
+		}
+		if condition.TagCode == "" {
+			return domain.TagUserQueryRequest{}, fmt.Errorf("tag_code is required")
+		}
+		request.Conditions[index] = condition
+	}
+
+	return request, nil
+}

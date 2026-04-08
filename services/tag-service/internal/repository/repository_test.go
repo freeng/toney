@@ -1,0 +1,49 @@
+package repository
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"user_persona/services/tag-service/internal/domain"
+)
+
+func TestBuildSingleTagQueryConditionUsesDedicatedTable(t *testing.T) {
+	t.Parallel()
+
+	clause, args, err := buildSingleTagQueryCondition(0, domain.TagSegmentCondition{
+		TagCode: "journey_stage",
+		Op:      "eq",
+		Value:   "register",
+	}, time.Now())
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if !strings.Contains(clause, tagServiceUserTagTable) {
+		t.Fatalf("expected dedicated tag table in clause, got %s", clause)
+	}
+	if len(args) != 3 {
+		t.Fatalf("expected 3 args, got %d", len(args))
+	}
+}
+
+func TestBuildTagQueryWhereUsesAnyJoiner(t *testing.T) {
+	t.Parallel()
+
+	where, args, err := buildTagQueryWhere([]domain.TagSegmentCondition{
+		{TagCode: "journey_stage", Op: "eq", Value: "register"},
+		{TagCode: "journey_stage", Op: "eq", Value: "active"},
+	}, "any", time.Now())
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if !strings.Contains(where, " OR ") {
+		t.Fatalf("expected OR joiner, got %s", where)
+	}
+	if !strings.Contains(where, tagServiceUserTagTable) {
+		t.Fatalf("expected dedicated tag table in clause, got %s", where)
+	}
+	if len(args) != 6 {
+		t.Fatalf("expected 6 args, got %d", len(args))
+	}
+}

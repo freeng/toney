@@ -1,0 +1,1313 @@
+下面给你一版**审阅并修正后的参考方案**，前提仍然是：**输入数据只有 3 个字段：手机号、短信内容、发送时间**。
+技术约束：**DDD、Go、微服务、MySQL、Redis**。
+
+先说结论：
+
+**在只有这 3 个字段的情况下，系统能做的不是“真实人口属性画像”，而是“基于短信触达事件的代理画像（proxy profile）”。**
+
+也就是说，不能可靠推断年龄、性别、收入、职业、婚育等人口属性，但可以做：
+
+* 短信触达活跃度
+* 时间分布特征
+* 内容主题标签
+* 业务意图标签
+* 用户旅程阶段代理信号
+* 风险信号
+* 最近行为摘要
+
+必须特别强调：
+
+* `sent_at` 是短信发送/到达时间，不是用户响应时间
+* 没有点击、回复、下单、登录结果时，所谓“偏好”和“活跃”都只能是**代理信号**
+* 文档里的“生命周期”“兴趣”“意图”都应带**置信度**
+
+如果后续补充了点击、回复、下单、支付等反馈数据，才可以从“触达画像”进一步升级成更接近真实的“行为画像”。
+
+---
+
+# 一、前置假设与边界
+
+在设计前，先把假设写清楚，否则后续实现和对外宣讲都容易跑偏。
+
+## 1）前置假设
+
+* 手机号已经做了标准化，一个手机号默认对应一个主体
+* 短信数据来源可信，且字段只有 `phone`、`content`、`sent_at`
+* 当前没有“是否送达成功”“是否点击”“是否回复”“是否转化”等反馈数据
+* 同一条短信可能重复导入，必须做**存储级幂等**
+
+## 2）能力边界
+
+当前系统更适合输出：
+
+* 触达频次
+* 主题分布
+* 业务旅程阶段
+* 风险线索
+
+当前系统不适合输出：
+
+* 人口属性
+* 真实偏好
+* 真实留存/流失原因
+* 精准推荐效果结论
+
+---
+
+# 二、系统目标
+
+构建一个基于短信日志的用户画像平台，支持：
+
+1. **用户统一身份**：以手机号为唯一主体
+2. **短信事件沉淀**：保存原始短信事件，并支持追溯
+3. **标签计算**：从短信内容和时间中提取可解释标签
+4. **画像聚合**：生成用户当前画像与历史快照
+5. **实时查询**：提供低延迟画像查询接口
+6. **标签圈选**：支持基于标签的人群筛选
+7. **规则扩展**：后续可接入更多数据源或模型能力
+
+---
+
+# 三、只靠这 3 个字段，能做什么画像
+
+## 1）强可信画像
+
+这些指标直接来自短信内容和时间，可信度最高：
+
+* 最近一次短信时间
+* 近7天短信数
+* 近30天短信数
+* 出现短信的活跃天数
+* 主时间段分布
+* 验证码类短信频率
+* 业务主题分布
+
+注意：
+
+* 这里的“主时间段分布”是**短信触达时间分布**，不是“用户主动偏好时间”
+* 这里的“活跃度”更准确地说是**短信触达活跃度**，不是“用户真实活跃度”
+
+## 2）中可信画像
+
+这些是基于内容语义和时间序列推断出的代理信号：
+
+* 登录/注册/支付/退款/物流等业务意图
+* 电商/金融/物流/教育/出行等主题偏向
+* 注册期、交易期、履约期、售后期、沉默期等旅程阶段
+* 深夜异常触达、多平台验证码、高敏感关键词等风险标签
+
+## 3）弱可信或不建议输出的画像
+
+以下内容不建议在当前输入条件下输出：
+
+* 年龄
+* 性别
+* 收入
+* 职业
+* 婚育
+* 真实兴趣偏好
+
+## 4）标签强弱说明
+
+建议所有标签都至少带这几个属性：
+
+* `score`
+* `confidence`
+* `source`
+* `updated_at`
+* `expires_at`
+
+---
+
+# 四、DDD 领域拆分
+
+建议拆成 4 个核心限界上下文。
+
+## 1）Identity（身份域）
+
+职责：
+
+* 以手机号为唯一身份入口
+* 负责手机号标准化与唯一约束
+* 提供按手机号查询用户能力
+
+核心概念：
+
+* `User`
+* `Phone`
+* `UserIdentity`
+
+## 2）Message（短信事件域）
+
+职责：
+
+* 接收原始短信数据
+* 负责幂等去重
+* 存储原始短信事件
+* 对外发布短信创建事件
+
+核心概念：
+
+* `SmsMessage`
+* `MessageFeature`
+* `MessageBatch`
+
+## 3）Tagging（标签域）
+
+职责：
+
+* 解析短信内容
+* 执行规则引擎或分类器
+* 产出用户标签与标签证据
+
+核心概念：
+
+* `TagDefinition`
+* `UserTag`
+* `TagEvidence`
+* `TagRule`
+
+## 4）Profile（画像域）
+
+职责：
+
+* 聚合统计指标和标签
+* 维护当前画像
+* 保存画像历史快照
+* 提供查询和圈选能力
+
+核心概念：
+
+* `UserProfile`
+* `ProfileSnapshot`
+* `Segment`
+
+---
+
+# 五、微服务拆分
+
+建议先拆成 4 个服务，职责清晰，也便于后续扩展。
+
+## 1）用户中心服务 `user-service`
+
+职责：
+
+* 手机号标准化
+* 用户创建
+* 用户主档查询
+
+主要接口：
+
+* `POST /users/init`
+* `GET /users/{userId}`
+* `GET /users/by-phone/{phone}`
+
+数据库表：
+
+* `persona_user`
+* `user_identity`
+
+## 2）短信接入服务 `message-service`
+
+职责：
+
+* 接收入库短信原始数据
+* 计算幂等键
+* 保存原始短信
+* 发布 `SmsMessageCreated`
+
+主要接口：
+
+* `POST /messages/import`
+* `GET /messages/{messageId}`
+* `GET /messages?phone={phone}`
+
+数据库表：
+
+* `sms_message`
+* `sms_message_import_log`
+
+## 3）标签引擎服务 `tag-service`
+
+职责：
+
+* 短信内容分类
+* 规则执行
+* 标签生成和更新
+
+主要接口：
+
+* `POST /tags/rebuild/{userId}`
+* `GET /tags/users/{userId}`
+* `POST /tag-rules`
+
+数据库表：
+
+* `tag_definition`
+* `tag_rule`
+* `user_tag`
+* `tag_evidence`
+
+## 4）画像服务 `profile-service`
+
+职责：
+
+* 聚合标签和统计指标
+* 维护当前画像与快照
+* 提供查询和圈选
+
+主要接口：
+
+* `GET /profiles/{userId}`
+* `GET /profiles/by-phone/{phone}`
+* `POST /profiles/rebuild/{userId}`
+* `POST /segments/query`
+
+数据库表：
+
+* `user_profile_snapshot`
+* `segment_task`
+* `segment_result`
+
+---
+
+# 六、领域模型设计
+
+## 1）Identity 域
+
+### 聚合根：`User`
+
+```go
+type User struct {
+    ID        int64
+    Phone     string
+    Status    UserStatus
+    CreatedAt time.Time
+    UpdatedAt time.Time
+}
+```
+
+规则：
+
+* 一个标准化手机号只对应一个用户
+* 手机号标准化必须在入域前完成
+* 重复创建要么返回已有用户，要么报唯一约束错误
+
+## 2）Message 域
+
+### 聚合根：`SmsMessage`
+
+```go
+type SmsMessage struct {
+    ID        int64
+    UserID    int64
+    Phone     string
+    Content   string
+    SentAt    time.Time
+    BizType   string
+    DedupKey  string
+    CreatedAt time.Time
+}
+```
+
+### 值对象：`MessageFeature`
+
+```go
+type MessageFeature struct {
+    HasCode      bool
+    HasMoney     bool
+    HasLink      bool
+    HasLogistics bool
+    HasPromotion bool
+    Keywords     []string
+}
+```
+
+规则：
+
+* 原始短信内容不可随意修改
+* 解析结果可重算
+* 幂等必须同时依赖 Redis 和 MySQL 唯一键，不能只靠缓存
+
+## 3）Tagging 域
+
+### 实体：`TagDefinition`
+
+```go
+type TagDefinition struct {
+    ID          int64
+    Code        string
+    Name        string
+    Category    string
+    DataType    string // enum/string/number/bool
+    Cardinality string // single/multi
+    Enabled     bool
+}
+```
+
+### 实体：`UserTag`
+
+```go
+type UserTag struct {
+    ID         int64
+    UserID     int64
+    TagCode    string
+    TagValue   string
+    Score      float64
+    Confidence float64
+    Source     string
+    Version    int
+    IsPrimary  bool
+    ExpiresAt  *time.Time
+    UpdatedAt  time.Time
+}
+```
+
+### 实体：`TagEvidence`
+
+```go
+type TagEvidence struct {
+    ID              int64
+    UserID          int64
+    TagCode         string
+    MessageID       int64
+    EvidenceExcerpt string
+    EvidenceHash    string
+    EvidenceTime    time.Time
+}
+```
+
+规则：
+
+* 标签必须可追溯到证据
+* 标签允许单值和多值两种基数
+* 标签必须支持衰减和过期
+* 标签证据应保留脱敏片段，不建议回传整条原文
+
+## 4）Profile 域
+
+### 聚合根：`UserProfile`
+
+```go
+type UserProfile struct {
+    UserID               int64
+    MessageActivityLevel string
+    JourneyStage         string
+    DominantTimeSlot     string
+    TopBizThemes         []string
+    RiskLevel            string
+    LastMessageAt        time.Time
+    ProfileVersion       int64
+    UpdatedAt            time.Time
+}
+```
+
+规则：
+
+* 画像是聚合结果，不允许手工直接修改
+* 每次构建生成一个新版本快照
+* 查询优先读取当前缓存或最新快照
+
+---
+
+# 七、标签体系设计
+
+建议分成 5 大类。
+
+## 1）行为统计标签
+
+* `msg_count_7d`
+* `msg_count_30d`
+* `message_days_30d`
+* `last_message_gap_days`
+* `message_activity_level`
+
+## 2）时间分布标签
+
+* `dominant_time_slot=morning|afternoon|evening|night`
+* `night_message_ratio_high=true|false`
+
+## 3）业务主题标签
+
+* `biz_theme_ecommerce`
+* `biz_theme_finance`
+* `biz_theme_logistics`
+* `biz_theme_travel`
+* `biz_theme_education`
+
+## 4）意图标签
+
+* `intent_register`
+* `intent_login`
+* `intent_payment`
+* `intent_refund`
+* `intent_delivery`
+* `intent_membership_renew`
+
+## 5）风险标签
+
+* `risk_high_verification_code_rate`
+* `risk_multi_platform_code`
+* `risk_abnormal_night`
+* `risk_sensitive_keywords`
+
+说明：
+
+* `biz_theme_*` 更适合作为主题线索，不建议解释成“真实兴趣”
+* `intent_*` 更适合作为阶段性动作信号，不是最终转化结果
+
+---
+
+# 八、核心流程设计
+
+## 流程 1：短信接入
+
+```text
+外部输入
+  -> message-service
+  -> 手机号标准化
+  -> 计算 dedup_key
+  -> 调 user-service 获取/创建 User
+  -> 保存 sms_message
+  -> 发布 SmsMessageCreated 事件
+```
+
+## 流程 2：标签计算
+
+```text
+SmsMessageCreated
+  -> tag-service 消费事件
+  -> 短信解析
+  -> 分类 / 关键词提取 / 规则匹配
+  -> 更新 user_tag
+  -> 保存 tag_evidence
+  -> 发布 UserTagChanged 事件
+```
+
+## 流程 3：画像聚合
+
+```text
+UserTagChanged
+  -> profile-service 消费事件
+  -> 拉取标签 + 统计指标
+  -> 生成新版本 user_profile_snapshot
+  -> 切换最新版本标记
+  -> 刷新 Redis
+```
+
+## 流程 4：画像查询
+
+```text
+客户端
+  -> profile-service
+  -> 先查 Redis 当前画像
+  -> miss 后查 MySQL 最新快照
+  -> 回填 Redis
+```
+
+---
+
+# 九、数据表设计
+
+## 1）用户表 `persona_user`
+
+说明：
+
+* 不建议直接使用表名 `user`，容易与数据库系统对象或通用语义冲突
+
+```sql
+CREATE TABLE persona_user (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    phone VARCHAR(32) NOT NULL UNIQUE,
+    status TINYINT NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+```
+
+## 2）短信表 `sms_message`
+
+说明：
+
+* 幂等不能只依赖 Redis，必须在表层加唯一键
+* `dedup_key` 可由 `sha256(normalized_phone + "|" + content + "|" + sent_at)` 生成
+
+```sql
+CREATE TABLE sms_message (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id BIGINT NOT NULL,
+    phone VARCHAR(32) NOT NULL,
+    content TEXT NOT NULL,
+    sent_at DATETIME NOT NULL,
+    biz_type VARCHAR(64) DEFAULT NULL,
+    dedup_key CHAR(64) NOT NULL,
+    created_at DATETIME NOT NULL,
+    UNIQUE KEY uk_dedup_key (dedup_key),
+    KEY idx_user_sent_at (user_id, sent_at),
+    KEY idx_phone_sent_at (phone, sent_at),
+    KEY idx_biz_type_sent_at (biz_type, sent_at)
+);
+```
+
+## 3）标签定义表 `tag_definition`
+
+```sql
+CREATE TABLE tag_definition (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    code VARCHAR(64) NOT NULL UNIQUE,
+    name VARCHAR(128) NOT NULL,
+    category VARCHAR(64) NOT NULL,
+    data_type VARCHAR(32) NOT NULL,
+    cardinality VARCHAR(16) NOT NULL DEFAULT 'single',
+    enabled TINYINT NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+```
+
+## 4）用户标签表 `user_tag`
+
+说明：
+
+* 原文版本中 `UNIQUE KEY (user_id, tag_code)` 会导致多值标签无法落库
+* 如果同一个用户可以同时拥有多个主题标签，就应支持 `(user_id, tag_code, tag_value)` 唯一
+
+```sql
+CREATE TABLE user_tag (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id BIGINT NOT NULL,
+    tag_code VARCHAR(64) NOT NULL,
+    tag_value VARCHAR(256) NOT NULL,
+    score DECIMAL(10,4) NOT NULL DEFAULT 0,
+    confidence DECIMAL(5,4) NOT NULL DEFAULT 0,
+    source VARCHAR(64) NOT NULL,
+    version INT NOT NULL DEFAULT 1,
+    is_primary TINYINT NOT NULL DEFAULT 0,
+    expires_at DATETIME DEFAULT NULL,
+    updated_at DATETIME NOT NULL,
+    UNIQUE KEY uk_user_tag_value (user_id, tag_code, tag_value),
+    KEY idx_user_tag_code (user_id, tag_code),
+    KEY idx_tag_code_value (tag_code, tag_value)
+);
+```
+
+## 5）标签证据表 `tag_evidence`
+
+说明：
+
+* 证据建议保留脱敏摘要和哈希，不建议把整条原文长期暴露给查询层
+
+```sql
+CREATE TABLE tag_evidence (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id BIGINT NOT NULL,
+    tag_code VARCHAR(64) NOT NULL,
+    message_id BIGINT NOT NULL,
+    evidence_excerpt VARCHAR(200) DEFAULT NULL,
+    evidence_hash CHAR(64) DEFAULT NULL,
+    evidence_time DATETIME NOT NULL,
+    created_at DATETIME NOT NULL,
+    KEY idx_user_tag (user_id, tag_code),
+    KEY idx_message_id (message_id)
+);
+```
+
+## 6）画像快照表 `user_profile_snapshot`
+
+说明：
+
+* 原文版本中“每次构建生成新版本快照”与“`UNIQUE KEY (user_id)`”冲突
+* 如果要保留快照历史，就必须让同一用户拥有多个版本
+
+```sql
+CREATE TABLE user_profile_snapshot (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id BIGINT NOT NULL,
+    profile_json JSON NOT NULL,
+    profile_version BIGINT NOT NULL,
+    is_latest TINYINT NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL,
+    UNIQUE KEY uk_user_profile_version (user_id, profile_version),
+    KEY idx_user_latest (user_id, is_latest)
+);
+```
+
+---
+
+# 十、Redis 设计
+
+Redis 主要做三件事。
+
+## 1）当前画像缓存
+
+key：
+
+```text
+profile:current:{userId}
+```
+
+value：
+
+```json
+{
+  "message_activity_level": "high",
+  "journey_stage": "delivery",
+  "dominant_time_slot": "evening",
+  "top_biz_themes": ["电商", "物流"],
+  "risk_level": "low"
+}
+```
+
+TTL：
+
+* 30 分钟到 2 小时
+* 标签变更时主动刷新或删除
+
+## 2）标签缓存
+
+```text
+user:tags:{userId}
+```
+
+用于高频查询标签列表。
+
+## 3）幂等辅助缓存
+
+```text
+msg:dedup:{dedupKey}
+```
+
+说明：
+
+* Redis 只做性能优化
+* 最终幂等应以 MySQL 唯一键为准
+
+---
+
+# 十一、DDD 分层结构（Go 推荐）
+
+每个微服务建议按 DDD 分层。
+
+```text
+/internal
+  /app
+  /domain
+    /model
+    /service
+    /repository
+    /event
+  /infra
+    /persistence
+    /cache
+    /mq
+    /rpc
+  /interfaces
+    /http
+    /grpc
+    /consumer
+```
+
+以 `profile-service` 为例：
+
+```text
+profile-service/
+  cmd/
+    server/main.go
+  internal/
+    app/
+      command/
+      query/
+      service/
+    domain/
+      model/
+        user_profile.go
+      repository/
+        profile_repository.go
+      service/
+        profile_builder.go
+      event/
+        user_tag_changed.go
+    infra/
+      persistence/
+        mysql/
+          profile_repo.go
+      cache/
+        redis/
+          profile_cache.go
+      mq/
+        consumer.go
+    interfaces/
+      http/
+        profile_handler.go
+  api/
+  configs/
+  go.mod
+```
+
+---
+
+# 十二、核心接口设计
+
+## 1）导入短信
+
+```http
+POST /messages/import
+Content-Type: application/json
+```
+
+```json
+{
+  "phone": "13800138000",
+  "content": "【某电商】您购买的商品已发货，快递单号SF123456",
+  "sent_at": "2026-04-07 10:30:00"
+}
+```
+
+## 2）按手机号查询画像
+
+```http
+GET /profiles/by-phone/13800138000
+```
+
+返回：
+
+```json
+{
+  "user_id": 10001,
+  "phone": "13800138000",
+  "message_activity_level": "medium",
+  "journey_stage": "delivery",
+  "dominant_time_slot": "morning",
+  "top_biz_themes": ["电商", "物流"],
+  "intents": ["delivery"],
+  "risk_level": "low",
+  "updated_at": "2026-04-07T10:35:00+08:00"
+}
+```
+
+## 3）标签查询
+
+```http
+GET /tags/users/10001
+```
+
+## 4）圈选人群
+
+```http
+POST /segments/query
+```
+
+```json
+{
+  "conditions": [
+    {"tag_code": "dominant_time_slot", "op": "eq", "value": "evening"},
+    {"tag_code": "biz_theme_ecommerce", "op": "eq", "value": "high"},
+    {"tag_code": "risk_high_verification_code_rate", "op": "eq", "value": "false"}
+  ],
+  "page": 1,
+  "size": 100
+}
+```
+
+---
+
+# 十三、标签计算规则示例
+
+## 1）验证码识别
+
+规则：
+
+* 命中关键词：验证码、校验码、动态码
+* 提取 4 到 8 位数字
+* 再根据上下文细分为注册、登录、支付校验等场景
+
+输出：
+
+* `intent_login` 或 `intent_register`
+* `biz_type=auth`
+
+风险标签不要一条短信就直接打满，建议改为窗口统计：
+
+* 最近 3 天验证码短信数超过阈值，再输出 `risk_high_verification_code_rate`
+* 最近 3 天来自多个平台，再输出 `risk_multi_platform_code`
+
+## 2）物流识别
+
+规则：
+
+* 命中关键词：发货、快递、签收、运单、取件
+
+输出：
+
+* `biz_theme_logistics`
+* `intent_delivery`
+* `journey_stage=delivery`
+
+## 3）支付与退款识别
+
+规则：
+
+* 命中“支付成功、扣款、账单、分期”时，输出支付相关标签
+* 命中“退款、退回、退款到账”时，输出退款相关标签
+
+输出：
+
+* `biz_theme_finance`
+* `intent_payment` 或 `intent_refund`
+
+注意：
+
+* 不建议一次匹配同时输出 `intent_payment` 和 `intent_refund`，除非文本里确实同时出现两个动作
+
+## 4）旅程阶段识别
+
+可按关键词与时间窗给出代理阶段：
+
+* 注册验证码 -> `journey_stage=register`
+* 下单/支付 -> `journey_stage=transaction`
+* 发货/签收 -> `journey_stage=delivery`
+* 退款/售后 -> `journey_stage=after_sale`
+* 长时间没有短信 -> `journey_stage=silent`
+
+## 5）短信触达活跃度分层
+
+示例：
+
+* 近7天短信数 >= 10：`high`
+* 近7天短信数 3 到 9：`medium`
+* 近7天短信数 < 3：`low`
+
+输出：
+
+* `message_activity_level`
+
+---
+
+# 十四、应用服务示例
+
+## 1）导入短信应用服务
+
+```go
+type ImportSmsCommand struct {
+    Phone   string
+    Content string
+    SentAt  time.Time
+}
+
+type MessageAppService struct {
+    userRepo domain.UserRepository
+    msgRepo  domain.MessageRepository
+    eventBus EventBus
+}
+
+func (s *MessageAppService) Import(ctx context.Context, cmd ImportSmsCommand) error {
+    phone := normalizePhone(cmd.Phone)
+    dedupKey := buildDedupKey(phone, cmd.Content, cmd.SentAt)
+
+    exists, err := s.msgRepo.ExistsByDedupKey(ctx, dedupKey)
+    if err != nil {
+        return err
+    }
+    if exists {
+        return nil
+    }
+
+    user, err := s.userRepo.GetOrCreateByPhone(ctx, phone)
+    if err != nil {
+        return err
+    }
+
+    msg := domain.NewSmsMessage(user.ID, phone, cmd.Content, cmd.SentAt, dedupKey)
+    if err := s.msgRepo.Save(ctx, msg); err != nil {
+        if errors.Is(err, domain.ErrDuplicateMessage) {
+            return nil
+        }
+        return err
+    }
+
+    return s.eventBus.Publish(ctx, domain.SmsMessageCreated{
+        MessageID: msg.ID,
+        UserID:    user.ID,
+        SentAt:    msg.SentAt,
+    })
+}
+```
+
+## 2）画像构建领域服务
+
+```go
+type ProfileBuilder interface {
+    Build(ctx context.Context, userID int64) (*domain.UserProfile, error)
+}
+
+type DefaultProfileBuilder struct {
+    tagRepo domain.UserTagRepository
+    msgRepo domain.MessageRepository
+}
+
+func (b *DefaultProfileBuilder) Build(ctx context.Context, userID int64) (*domain.UserProfile, error) {
+    tags, err := b.tagRepo.FindByUserID(ctx, userID)
+    if err != nil {
+        return nil, err
+    }
+
+    stats, err := b.msgRepo.AggregateStats(ctx, userID)
+    if err != nil {
+        return nil, err
+    }
+
+    profile := domain.NewUserProfile(userID)
+    profile.ApplyStats(stats)
+    profile.ApplyTags(tags)
+
+    return profile, nil
+}
+```
+
+---
+
+# 十五、服务间通信建议
+
+## 同步调用
+
+用于低延迟、强一致入口场景：
+
+* `message-service -> user-service`
+
+推荐：
+
+* gRPC
+
+## 异步通信
+
+用于解耦、削峰和最终一致：
+
+* `SmsMessageCreated`
+* `UserTagChanged`
+* `ProfileRebuilt`
+
+推荐：
+
+* Kafka / RabbitMQ / NATS
+
+如果已经确定使用微服务，**消息总线几乎是必需品**，否则服务之间会快速耦合。
+
+---
+
+# 十六、画像计算策略
+
+推荐采用**实时更新 + 离线补偿**。
+
+## 1）实时链路
+
+新短信进入后：
+
+* 实时解析
+* 实时更新标签
+* 实时重建当前画像
+
+适合：
+
+* 单用户画像查询
+* 近实时风控
+
+## 2）离线任务
+
+定时任务每日或每小时执行：
+
+* 重算时间分布
+* 清理过期标签
+* 执行衰减
+* 修正规则升级后的历史结果
+
+适合：
+
+* 全量修复
+* 大批量圈选前刷新
+
+---
+
+# 十七、标签衰减机制
+
+只有短信数据时，时间衰减非常重要。
+
+示例：
+
+* `intent_payment`：30 天后降权
+* `intent_register`：7 天后过期
+* `biz_theme_travel`：90 天后衰减
+* `risk_high_verification_code_rate`：按最近 3 天窗口计算
+
+示例公式：
+
+```text
+new_score = old_score * e^(-lambda * days)
+```
+
+如果标签是硬失效型，也可以直接用：
+
+```text
+if now > expires_at then invalid
+```
+
+---
+
+# 十八、查询性能设计
+
+## 1）MySQL
+
+重点索引：
+
+* `sms_message(user_id, sent_at)`
+* `user_tag(user_id, tag_code)`
+* `user_tag(tag_code, tag_value)`
+* `user_profile_snapshot(user_id, is_latest)`
+
+## 2）Redis
+
+热点画像直接缓存：
+
+* 单用户查询优先走 Redis
+* 圈选第一版优先走 MySQL
+* Redis bitmap / set 可作为后续优化手段
+
+## 3）圈选优化
+
+运营圈选不要直接扫短信原文表，应基于：
+
+* `user_tag`
+* `user_profile_snapshot`
+
+---
+
+# 十九、安全与合规
+
+手机号和短信内容都很敏感，必须做最小化治理。
+
+## 1）手机号脱敏
+
+展示层只显示：
+
+* `138****8000`
+
+## 2）短信内容治理
+
+短信内容中可能包含：
+
+* 验证码
+* 金额
+* 链接
+* 身份信息
+
+建议：
+
+* 原文表严格控权
+* 敏感字段做加密存储或脱敏存储
+* 标签证据只保留必要摘要
+* 查询接口默认不返回短信原文
+
+## 3）审计日志
+
+建议记录：
+
+* 谁查询了画像
+* 查询了谁
+* 查询时间
+* 查询用途
+
+---
+
+# 二十、第一版最小可用方案
+
+如果目标是尽快上线，建议先做 MVP。
+
+## 1）服务拆分
+
+优先做：
+
+* `user-service`
+* `message-service`
+* `profile-service`
+
+`tag-service` 第一版可以内嵌在 `profile-service`，后续再拆。
+
+## 2）MVP 标签
+
+只做 8 到 10 个最有价值标签：
+
+* `message_activity_level`
+* `last_message_gap_days`
+* `dominant_time_slot`
+* `biz_theme_ecommerce`
+* `biz_theme_logistics`
+* `biz_theme_finance`
+* `intent_login`
+* `intent_payment`
+* `risk_high_verification_code_rate`
+* `journey_stage`
+
+## 3）MVP 技术实现
+
+* MySQL：主存储
+* Redis：当前画像缓存
+* 规则引擎：关键词词典 + 正则
+* 暂不引入复杂 NLP
+
+---
+
+# 二十一、推荐技术栈
+
+## Go
+
+* Web：Gin / Fiber
+* ORM：GORM / sqlx
+* 配置：Viper
+* 日志：Zap
+* 依赖注入：Wire
+* RPC：gRPC
+* 消息：Kafka / RabbitMQ / NATS
+* 定时任务：cron
+
+## MySQL
+
+* 8.0+
+* 关系表保存标签
+* JSON 字段保存画像快照
+
+## Redis
+
+* 6.x+
+
+---
+
+# 二十二、这个场景的关键难点
+
+## 1）数据维度太少
+
+难点不是存储，而是**解释边界和标签可信度**。
+
+解决：
+
+* 每个标签带 `confidence`
+* 每个标签保留 `evidence`
+* 对外明确说明“这是代理信号，不是真实属性”
+
+## 2）短信内容噪声大
+
+解决：
+
+* 规则引擎优先
+* 关键词词典 + 正则 + 简单分类器
+* 后续再引入轻量 NLP
+
+## 3）画像时效性强
+
+解决：
+
+* 事件驱动更新
+* 标签衰减
+* 定时重算
+
+## 4）模型与表结构容易不一致
+
+这是原文里最需要修正的一点。
+
+典型问题包括：
+
+* 说要保留快照历史，但表结构只允许单行
+* 需要多值标签，但唯一键只支持单值
+* 想做幂等，但只有缓存没有数据库约束
+
+这些地方如果不提前修正，后面实现时会不断返工。
+
+---
+
+# 二十三、推荐的演进路线
+
+## Phase 1
+
+* 规则引擎
+* MySQL + Redis
+* 3 个核心服务
+* 先做当前画像和基础圈选
+
+## Phase 2
+
+* 拆出独立 `tag-service`
+* 接入 MQ
+* 引入快照历史和批量重算
+
+## Phase 3
+
+引入机器学习或 NLP：
+
+* 文本分类
+* 相似标签发现
+* 主题聚类
+
+---
+
+# 二十四、最终建议架构
+
+```text
+                +----------------------+
+                |   外部短信数据源      |
+                +----------+-----------+
+                           |
+                           v
+                +----------------------+
+                |   message-service     |
+                | 接入 / 去重 / 存储     |
+                +----------+-----------+
+                           |
+                    SmsMessageCreated
+                           |
+                           v
+                +----------------------+
+                |     tag-service       |
+                | 解析 / 规则 / 标签     |
+                +----------+-----------+
+                           |
+                     UserTagChanged
+                           |
+                           v
+                +----------------------+
+                |   profile-service     |
+                | 聚合 / 快照 / 圈选     |
+                +----------+-----------+
+                           |
+                  +--------+--------+
+                  |                 |
+                  v                 v
+            +-----------+     +-----------+
+            |   Redis   |     |   MySQL   |
+            | 当前缓存   |     | 持久化存储 |
+            +-----------+     +-----------+
+
+                +----------------------+
+                |     user-service      |
+                | 号码归一化 / 主档管理   |
+                +----------------------+
+```
+
+---
+
+# 二十五、结论
+
+这个题目最重要的不是把架构画得多大，而是**把“能推断什么、不能推断什么”说清楚**。
+
+只有手机号、短信内容、发送时间时，最合理的系统定位应当是：
+
+**“基于短信触达事件与文本语义的用户标签与代理画像系统”**
+
+而不是：
+
+**“基于短信推断人口属性的精准全知画像系统”**
+
+这样设计的好处是：
+
+* 真实
+* 可解释
+* 合规
+* 易落地
+* 后续容易扩展
